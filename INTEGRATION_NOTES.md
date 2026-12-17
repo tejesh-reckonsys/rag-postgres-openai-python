@@ -14,6 +14,10 @@
 | F-08 | 1 | friction | SQL spans (from the SQLAlchemy instrumentor) are named only `SELECT` / `WITH` / `connect`. | Kept as children of the retrieval step. | None (instrumentor behaviour). |
 | F-09 | 1 | doc gap | FT-06 (redaction) can only pass if redaction tokens appear in captured content, so a canary must travel through the app and the capture mode must be `redacted`. FT-08 is not computed by `run_checks` unless `exporter_down=` is passed. | `scripts/conformance_check.py` puts the canary into the user message and runs `check_exporter_down` once. | State both in the integration guide. |
 | F-10 | 1 | friction | `full` capture is refused unless environment is `local`/`demo`. | App defaults to `demo` + `redacted`. | None (intended); mention in the guide's quick start. |
+| F-11 | 2 | doc gap / bug | Sentry fragment uses `traces_endpoint: ${env:SENTRY_OTLP_TRACES_ENDPOINT}` verbatim. The Sentry client-key page gives `.../integration/otlp` (no `/v1/traces`); using that value gives HTTP 404 from Sentry and the collector logs "Exporting failed. Dropping data" (a permanent error, nothing retried). | `.env` value ends in `/v1/traces`. | State in `.env.example` and `deploy/README.md` that the value must end in `/v1/traces`, or have the fragment use `endpoint:` (which appends it). |
+| F-12 | 2 | friction | `deploy/` is designed to be merged into one compose file. That gives one project name; the task needs the app Postgres and the viewer stack in different projects. | Kept two compose files: root `docker-compose.yaml` (project `rag-postgres-openai-python`, untouched) and `observability/compose.yaml` (`name: cxo-demo`, copied as is plus that line). `scripts/stack.sh` runs both. | Document the "separate compose project" layout as an option; the sample has no `name:`, so the project is named after the directory. |
+| F-13 | 2 | friction | `init-env.sh --viewers` takes only the viewers it knows; Sentry in a slot works but the script's closing hint says Sentry is manual. `COLLECTOR_UID/GID` was set to 1002 (ours) correctly. Collector 0.167 warns on every start: `otlphttp` alias and `batch` processor deprecated. | None needed. | Move to `otlp_http` and exporter-level batching. |
+| F-14 | 2 | friction | Default host ports 4317/4318/6006 are taken here; the stack needs `OTLP_*_PORT`/`PHOENIX_PORT` overrides. They are supported through `.env`. | `.env`: 14317, 14318, 16006. | None. |
 
 ### Redaction gaps
 
@@ -64,9 +68,12 @@ Not wired: Azure/azd infra variables (`infra/`, workflow); this is a local demo 
 
 ## Viewer findings
 
-- Phoenix: (not yet)
-- Langfuse: (not yet)
-- Sentry: (not yet)
+Stage 2 smoke request (`scenario_id=stage2-smoke`, `session_id=stage2-session-2`, advanced flow), trace `c5dbf0c9969f22b344711307a6ad5d8d`, 13 spans, root `POST /chat`. All three viewers received all 13 spans.
+
+- Phoenix (project `default`): 13 spans, root `POST /chat`. Kinds mapped from `openinference.span.kind`: AGENT x2, LLM x2, EMBEDDING, RETRIEVER, TOOL; the root and SQL spans show kind UNKNOWN (no openinference kind on plain server/db spans). `session.id` groups into sessions (GraphQL shows `stage2-session-1` and `-2`, 1 trace each). `createx.scenario.id` is a plain attribute on every span. Token counts shown (`llm.token_count.*`, 1100 and 411). No cost: a local Ollama model has no price (no `createx.cost.amount`). SQL spans are shown as `SELECT`/`WITH`/`connect`, noisy but harmless.
+- Langfuse (v2 observations API, `events_only` mode): 13 observations; types GENERATION x2 (model, `usageDetails` input/output), EMBEDDING, RETRIEVER, TOOL, AGENT x2, SPAN (root and SQL). `sessionId` is mapped from `session.id` on every observation. Scenario, run id, workflow, feature and capture mode appear only as metadata (`attributes.createx.scenario.id`, ...), so scenario cannot be used as a first-class filter, only as metadata. `userId` is empty (the app sends none). Cost: `totalCost` is null, same reason as Phoenix (no price for the local model), so the `createx.cost.amount` to `langfuse.observation.cost_details` mapping could not be exercised. Input/output are present (redacted capture).
+- Sentry (SaaS, spans dataset, project `rag-demo-azure-samples`): 13 spans for the trace; one `http.server` transaction (`POST /chat`), `gen_ai.invoke_agent` x2, `gen_ai.chat` x2 (model, token counts 411 and 1100), `gen_ai.embeddings`, `gen_ai.retrieval`, `gen_ai.execute_tool`, `db` x5. `createx.scenario.id`, `session.id`, `createx.run.id` are queryable as `tags[...]`. Sentry shows the full SQL text as description (the bound embedding is a parameter, so it is not in the text). The retrieval span has no description. The Sentry API took about a minute to show the spans, and a query with `project=<id>` and a 1h period returned nothing while `project=-1` with 24h worked.
+- Collector logs: no export errors after the Sentry URL fix (F-11); before it, Sentry exports were dropped with 404 (the first trace `d52eefe0...` therefore exists in Phoenix and Langfuse, not in Sentry).
 
 ## Setup notes
 
@@ -87,3 +94,10 @@ Stage 1 (library integration):
 - Host port 4318 (default OTLP) is taken by another service, so `.env` points the endpoint at the closed port `127.0.0.1:14318` until the collector exists (spans are dropped without errors; FT-08 verifies this).
 - Unit tests that need Postgres (`tests/test_api_routes.py`, `tests/test_postgres_searcher.py`) use `localhost:5432`, which is another service on this host; they were not run. `tests/test_observability.py` and the DB-free tests were.
 - Conformance: `python scripts/conformance_check.py` (see `DEV_SETUP.md`). Last run: FT-01 to FT-11 pass for `/chat` and `/chat/stream`, advanced flow (13 spans each); simple flow passes FT-01..07, 09..11.
+
+Stage 2 (viewers):
+
+- `observability/` is a copy of the library's `deploy/` plus `name: cxo-demo` in `compose.yaml`; `.env`, `.credentials` and `data/` are git-ignored by its own `.gitignore`. Generated by `observability/scripts/init-env.sh --viewers phoenix,langfuse,sentry` (credentials file: `observability/.credentials`).
+- Ports remapped in our `.env`: collector 14317/14318, Phoenix 16006, Langfuse 3000 (free). The app's `CREATEX_OBSERVE_ENDPOINT` is now `http://127.0.0.1:14318`.
+- Start/stop: `scripts/stack.sh up|down|status|logs`. `down` runs `stop`, never `down -v`, so volumes survive.
+- The app Postgres container was not recreated by this stage (same container, unchanged start time).

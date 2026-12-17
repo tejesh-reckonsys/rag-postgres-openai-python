@@ -73,3 +73,34 @@ python scripts/conformance_check.py --tree       # also print the span trees
 ```
 
 Tests: `TELEMETRY_BACKEND=none` is set in `tests/conftest.py`.
+
+## Viewer stack (collector + Phoenix + Langfuse + Sentry export)
+
+Copied from the library's `deploy/` sample into `observability/` (own compose file, compose project `cxo-demo`). The app's Postgres stays in the root `docker-compose.yaml` (project `rag-postgres-openai-python`); the two files are never merged, so the Postgres container and volume are never touched by the viewer stack.
+
+```shell
+scripts/stack.sh up       # Postgres + collector + Phoenix + Langfuse (first run creates observability/.env and .credentials)
+scripts/stack.sh status
+scripts/stack.sh logs [service]   # default: otel-collector
+scripts/stack.sh down     # `stop` only: containers and volumes are kept, other projects untouched
+```
+
+| What | Where |
+|---|---|
+| Collector OTLP/HTTP (the app's `CREATEX_OBSERVE_ENDPOINT`) | http://127.0.0.1:14318 (gRPC 14317); defaults 4317/4318 are taken on this host |
+| Phoenix UI | http://127.0.0.1:16006 (default 6006 is taken) |
+| Langfuse UI | http://127.0.0.1:3000 |
+| Sentry | SaaS, exported by the collector; no local service |
+| Logins (Phoenix, Langfuse) | `observability/.credentials` (git-ignored, mode 600; do not print) |
+| Secrets, ports, `COLLECTOR_VIEWER_1..3` | `observability/.env` (git-ignored; Sentry endpoint and key live here) |
+| Raw evidence of exported spans | `observability/data/traces.jsonl` (git-ignored) |
+
+Sentry values: `SENTRY_OTLP_TRACES_ENDPOINT` must be the full traces URL ending in `/v1/traces`; the project's "OpenTelemetry" client-key endpoint (`.../integration/otlp`) needs that suffix added (otherwise HTTP 404 and dropped spans).
+
+Smoke request:
+
+```shell
+curl -s localhost:8123/chat -H 'content-type: application/json' -d '{
+  "input":[{"role":"user","content":"Which hiking boots do you have under $150?"}],
+  "context":{"session_id":"my-session","scenario_id":"my-scenario","overrides":{"use_advanced_flow":true}}}'
+```
