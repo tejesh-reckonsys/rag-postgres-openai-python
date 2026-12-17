@@ -18,6 +18,7 @@ See INTEGRATION_NOTES.md.
 
 from __future__ import annotations
 
+import contextvars
 import importlib.metadata
 import logging
 import os
@@ -99,6 +100,12 @@ def instrument_app(app: Any) -> bool:
     return instrument(app)
 
 
+def add_header_context(app: Any) -> None:
+    """Add ``HeaderContextMiddleware`` (call after ``instrument_app``)."""
+    if backend() == "createx":
+        app.add_middleware(HeaderContextMiddleware)
+
+
 def instrument_engine(engine: Any) -> None:
     """Add one span per SQL statement (child of the retrieval step) to the SQLAlchemy engine."""
     if backend() != "createx":
@@ -151,13 +158,54 @@ class RequestContext:
         )
 
 
+# Values from the optional X-Session-Id / X-Scenario-Id headers (see HeaderContextMiddleware). They exist so
+# that a request which fails body validation (HTTP 422, the handler never runs) still has a session and scenario.
+_header_ids: contextvars.ContextVar[dict[str, str]] = contextvars.ContextVar("header_ids", default={})
+
+
+class HeaderContextMiddleware:
+    """Pure ASGI middleware: read ``X-Session-Id`` / ``X-Scenario-Id`` and set the telemetry context.
+
+    Runs inside the server span (the instrumentor's middleware is outermost), so the root span of a request that
+    never reaches the handler (422) carries session, scenario and run id. Precedence for the chat handlers:
+    ``context.session_id`` / ``context.scenario_id`` in the body win, then the headers, then a generated
+    session (``session-<uuid>``) and the scenario ``adhoc``. The run id is generated here and reused by the handler.
+    """
+
+    def __init__(self, app: Any) -> None:
+        self.app = app
+
+    async def __call__(self, scope: Any, receive: Any, send: Any) -> None:
+        if scope["type"] != "http" or backend() != "createx":
+            return await self.app(scope, receive, send)
+        headers = {k.decode("latin-1").lower(): v.decode("latin-1").strip() for k, v in scope.get("headers", [])}
+        ids = {"run_id": str(uuid.uuid4())}
+        if headers.get("x-session-id"):
+            ids["session_id"] = headers["x-session-id"]
+        if headers.get("x-scenario-id"):
+            ids["scenario_id"] = headers["x-scenario-id"]
+        if len(ids) == 1:  # no header: nothing to add, the handler sets the context
+            return await self.app(scope, receive, send)
+        token = _header_ids.set(ids)
+        try:
+            with cx.context(  # type: ignore[union-attr]
+                session_id=ids.get("session_id") or f"session-{uuid.uuid4()}",
+                scenario_id=ids.get("scenario_id") or DEFAULT_SCENARIO_ID,
+                run_id=ids["run_id"],
+            ):
+                await self.app(scope, receive, send)
+        finally:
+            _header_ids.reset(token)
+
+
 def request_context(
     session_id: Optional[str], scenario_id: Optional[str], *, use_advanced_flow: bool, feature: str
 ) -> RequestContext:
+    header = _header_ids.get()
     return RequestContext(
-        session_id=(session_id or "").strip() or f"session-{uuid.uuid4()}",
-        scenario_id=(scenario_id or "").strip() or DEFAULT_SCENARIO_ID,
-        run_id=str(uuid.uuid4()),
+        session_id=(session_id or "").strip() or header.get("session_id") or f"session-{uuid.uuid4()}",
+        scenario_id=(scenario_id or "").strip() or header.get("scenario_id") or DEFAULT_SCENARIO_ID,
+        run_id=header.get("run_id") or str(uuid.uuid4()),
         workflow_name="rag_advanced" if use_advanced_flow else "rag_simple",
         feature=feature,
     )
@@ -203,6 +251,12 @@ def current_step():
 def record_empty_retrieval(data_source: str) -> None:
     if backend() == "createx":
         cx.record_empty_retrieval(data_source)  # type: ignore[union-attr]
+
+
+def record_fallback(from_: str, to: str, reason: str) -> None:
+    """A handled deviation (the span stays OK): recorded as the library's ``createx.fallback`` event."""
+    if backend() == "createx":
+        cx.record_fallback(from_, to, reason)  # type: ignore[union-attr]
 
 
 def set_root_io(input_value: Any = None, output_value: Any = None) -> None:

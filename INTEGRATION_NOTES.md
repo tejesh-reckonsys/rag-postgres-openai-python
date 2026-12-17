@@ -18,11 +18,24 @@
 | F-12 | 2 | friction | `deploy/` is designed to be merged into one compose file. That gives one project name; the task needs the app Postgres and the viewer stack in different projects. | Kept two compose files: root `docker-compose.yaml` (project `rag-postgres-openai-python`, untouched) and `observability/compose.yaml` (`name: cxo-demo`, copied as is plus that line). `scripts/stack.sh` runs both. | Document the "separate compose project" layout as an option; the sample has no `name:`, so the project is named after the directory. |
 | F-13 | 2 | friction | `init-env.sh --viewers` takes only the viewers it knows; Sentry in a slot works but the script's closing hint says Sentry is manual. `COLLECTOR_UID/GID` was set to 1002 (ours) correctly. Collector 0.167 warns on every start: `otlphttp` alias and `batch` processor deprecated. | None needed. | Move to `otlp_http` and exporter-level batching. |
 | F-14 | 2 | friction | Default host ports 4317/4318/6006 are taken here; the stack needs `OTLP_*_PORT`/`PHOENIX_PORT` overrides. They are supported through `.env`. | `.env`: 14317, 14318, 16006. | None. |
+| F-15 | 3a | missing feature | `init(exporter=...)` replaces the OTLP exporter, so conformance capture and export to the collector cannot happen together. | `Tee(SpanExporter)` forwarding to `InMemoryCapture` and an `OTLPSpanExporter`, passed as `exporter=` (verified: traces reached the collector). | An "also capture" option, or a ready `tee` exporter in `conformance`. |
+| F-16 | 3a/3b | bug / friction | A failing RETRIEVER step span (DB down, statement timeout) fails FT-07: `createx.retrieval.top_k` and `result_count` are required but only `set_retrieval` (after success) writes them. | 3b: `top_k` (known from the request) and `data_source` are now set when the step starts; `result_count` is not faked, so S18 and S20 still fail FT-07 for exactly that attribute and are listed as `known-gap F-16` in `demo/scenarios.py`. | Do not require `result_count` on an ERROR span, or let `step("retrieval")` take `top_k` up front. |
+| F-17 | 3a | missing feature | A 422 (request validation, handler never runs) gives a root span with no `run.id`/`session.id`/`scenario.id`, status UNSET and no content: FT-02 and FT-06 fail, outcome `error` cannot be expressed, and the trace cannot be tied to its scenario. | Runner uses only the checks that apply (trace shape, forbidden kinds, status code). | Client-error expectation (`outcome="client_error"`), and FT-02/06 should skip spans without GenAI content. | 3b: the app now reads optional `X-Session-Id` / `X-Scenario-Id` headers (`HeaderContextMiddleware`), so the 422 trace has session and scenario and FT-02 passes; FT-06 (no content on a request that never reached the handler) stays a `known-gap F-17` in S21. Library fix: a header-to-context helper, and a client-error outcome (`outcome="client_error"`, no FT-06 content rule).
+| F-18 | 3a | friction | No latency/slowness in `Expectation` or the contract; slow runs are `ok`. | Runner extras (`latency_share`, baseline compare). | Optional `max_duration` / `slow` expectation. |
+| F-19 | 3a | friction | Errors swallowed by the agents SDK inside a tool (embedding or DB failure) end as a misleading root error (`AttributeError: 'str' object has no attribute 'query'`, category `unknown`); the library classifies only the leaf (LLM/SQL spans). Nothing marks "root cause span". | Runner `root_cause` extra: deepest ERROR span. | Propagate the leaf's category to ancestors, or an `error.root_cause` marker. |
+| F-20 | 3a | friction | SDK-internal retries (openai client `max_retries=2`) are one long LLM span with no `createx.retry` event; the FT-11 recovery rule cannot be shown for this app. | Documented as not demonstrable. | Instrumentor could emit retry events. |
+| F-21 | 3b | doc gap | `cx.record_fallback(from_, to, reason)` only accepts an error category as `reason` (found in code); the guide shows a free text. | `reason="tool_schema_error"` for the placeholder-filter coercion (S05). | Say so in the guide, or accept free text in a separate attribute. |
+| F-22 | 3b | doc gap | `run_checks` never computes FT-08 (exporter down) or FT-12 (sessions); the guide documents all twelve. FT-12 is `check_session(runs, session_id)`, FT-08 is `check_exporter_down(...)`. | Runner calls both explicitly (S09 uses `check_session`; FT-08 is in `scripts/conformance_check.py`). | One sentence in the conformance guide. |
+| F-23 | 3b | friction | FT-06 in `redacted` mode fails for any run that has no redaction token in content, so every scenario (even a model-behaviour one) must carry a canary in the question; runs that fail before content is captured cannot pass FT-06 (S21). | Canary text appended to every question; S21 is a `known-gap F-17`. | Only require tokens when the scenario says it put sensitive text in. |
+| F-24 | 3b | friction | `Fault(span_kind=..., error_category=...)` matches any ERROR span with that kind; it does not say "the root cause is this span". A trace whose deepest error is the EMBEDDING span but whose root says `AttributeError` passes FT-09 either way. | `demo/checks.py::root_cause` (deepest ERROR span must match) for every error scenario. | A `root_cause` expectation, or a `deepest_error` helper in `conformance`. |
+| F-25 | 3b | friction | Streamed answers: the Answerer step must be a decorated async generator to stay open for the whole stream; the HTTP root span ends with the response. Nothing in the contract says a GenAI span may end after its server parent. | Ordering check in the runner (S02, S03). | Document it. |
 
 ### Redaction gaps
 
 - In `none` mode free attributes such as `db.statement` only get secret redaction, not PII redaction (SQL text is exported as is). In `redacted` mode the SQL parameters are not in `db.statement` here, but the SQL text of the hybrid search (with the embedding vector literal inlined by the driver for display) is exported; not a PII issue, but large.
 - Only content attributes (`input.value`, `output.value`, `llm.*` messages, retrieval documents) go through the redactor. App-defined attributes (`app.retrieval.filters`, tool arguments) are free-form: a filter value would be exported unredacted if it held PII.
+- Verified in 3b (S20, real `statement_timeout`): the exception event of the failed SQL statement (and of the retrieval and HTTP spans above it) is redacted and truncated by the library (`exception.message` is cut after about 2 000 characters with a `...[N chars]` marker, `exception.stacktrace` after 4 000). The raw canary question and the 768-value embedding vector are not on any span; they sit after the cut. `db.statement` holds the SQL with `$n` placeholders only. The full parameters do appear in the app's own error log (`logging.exception` in the handler), which is outside telemetry. A shorter failing statement would put its (redacted) parameters inside the cut, so this depends on statement length, not on a rule. S10 and S11 scan every string of every span (names, attributes, event attributes, status descriptions) for the canary values: none found in `redacted` or `none` mode.
+- `createx.error.category` is classified from the exception type; a cancelled SQL statement is `timeout` (good), but the SQL span's `error.type` is `_OTHER` instead of the driver's class because the SQLAlchemy instrumentor sets it (instrumentor behaviour, not the library).
 - (to extend in later stages)
 
 ## Docs gaps
@@ -36,6 +49,11 @@ Learned from the library code, not from the docs:
 - The official OpenAI instrumentor covers chat, embeddings and the Responses API, which is what openai-agents uses; the agents SDK model calls appear as LLM spans without extra work.
 - `cx.step` works as sync/async context manager and as a decorator on (async) generators; the decorator is how a streamed answer stays inside one step.
 - `capture_spans(install, shutdown)` hands `install` the exporter to pass to `init(exporter=...)`.
+
+- (3b) `run_checks` runs FT-01..07 and FT-09..11 only; FT-08 and FT-12 are separate functions (F-22).
+- (3b) `record_fallback` reason must be an error category (F-21).
+- (3b) The span kind is read from `openinference.span.kind` (or derived from `gen_ai.operation.name`); `contract.OPERATION_TO_KIND` is the map. `contract.is_content_key` says which attributes the capture mode controls.
+- (3b) Redaction applies to span names, `exception.message` and `exception.stacktrace` too (truncated at about 2 000 and 4 000 characters); it was not documented.
 
 ## Instrumentation decisions
 
@@ -75,6 +93,24 @@ Stage 2 smoke request (`scenario_id=stage2-smoke`, `session_id=stage2-session-2`
 - Sentry (SaaS, spans dataset, project `rag-demo-azure-samples`): 13 spans for the trace; one `http.server` transaction (`POST /chat`), `gen_ai.invoke_agent` x2, `gen_ai.chat` x2 (model, token counts 411 and 1100), `gen_ai.embeddings`, `gen_ai.retrieval`, `gen_ai.execute_tool`, `db` x5. `createx.scenario.id`, `session.id`, `createx.run.id` are queryable as `tags[...]`. Sentry shows the full SQL text as description (the bound embedding is a parameter, so it is not in the text). The retrieval span has no description. The Sentry API took about a minute to show the spans, and a query with `project=<id>` and a 1h period returned nothing while `project=-1` with 24h worked.
 - Collector logs: no export errors after the Sentry URL fix (F-11); before it, Sentry exports were dropped with 404 (the first trace `d52eefe0...` therefore exists in Phoenix and Langfuse, not in Sentry).
 
+- Stage 3a: `exporter=` / `Tee` pattern, `Expectation` fields and multi-run checks are in code only (`conformance/expectation.py`, `checks.py`); the guide documents FT-11/FT-12 but not that `run_checks` never runs FT-12 or FT-08 by itself.
+
+### Stage 3b: what each viewer shows per scenario type (full run, 26 traces, all complete in all three)
+
+Counts were checked by API for every exported trace (spans found equal spans exported in Phoenix, Langfuse and Sentry, no span dropped, including the single-span 422 trace and the 27-span `top=20` trace). Sentry ingestion lag was under one minute.
+
+| scenario type | Phoenix | Langfuse | Sentry |
+|---|---|---|---|
+| Happy path (S01-S03) | Full tree, kinds AGENT/LLM/TOOL/EMBEDDING/RETRIEVER mapped from `openinference.span.kind`; root and SQL spans show kind UNKNOWN. Token counts on LLM spans. | Tree of observations; LLM calls become GENERATION with model and `usageDetails`; root and SQL are plain SPAN. No cost shown (there is no price source). | Spans dataset only: `http.server`, `gen_ai.invoke_agent`, `gen_ai.chat`, `gen_ai.embeddings`, `gen_ai.execute_tool`, `db`; token counts as `gen_ai.usage.*`. Readable as a waterfall, no GenAI-specific view of messages. |
+| Errors (S12-S14, S16, S18, S20) | ERROR status on the whole chain, status message on every span; root kind UNKNOWN, so the red chain has to be expanded to the leaf by hand. Best view for "walk down to the deepest red span". | `level=ERROR` and `statusMessage` per observation; the leaf EMBEDDING/GENERATION carries the real 404 text. No "root cause" cue. | `span.status=error` on the chain. The OTLP spans do not create Sentry issues (errors dataset empty for the S16 trace), so there is no alert or grouping; only the span view. |
+| Sessions (S09) | `session.id` is an attribute on every span; the Sessions page was not checked. | `sessionId` is mapped on every observation (Sessions list not served in v4 events-only mode: `/api/public/sessions` returned 404, so grouping was checked per observation). | No session concept; `session.id` is a span attribute. |
+| Latency (S15, S17, S19) | Waterfall makes the owner obvious (LLM 6 s, embedding 4 s, blocked SQL). SQL spans are named only `WITH` / `SELECT` / `connect` (F-08). | Per-observation latency; fine for finding the long one, no waterfall. | Waterfall with span durations; best of the three for "which span is long". |
+| Privacy (S10, S11) | Checked on the exported spans (API): `input.value` holds `[REDACTED:...]` tokens in `redacted` mode and no content attribute exists in `none` mode. The UI panels were not checked. | Not checked in the UI. | Not checked in the UI. |
+| Client error (S21) | One span, status UNSET, found by `session.id`. | One SPAN with the session id. | One `http.server` span, status ok (4xx is not an error for a server span). |
+| Fallback / empty retrieval (S05, S06) | The spans API returns the events (`createx.fallback`, `createx.retrieval.empty`); the UI was not checked. | Not checked in the UI (the default v2 observation fields do not include the scenario id). | Not checked. |
+
+Cost is not shown anywhere: Ollama has no price, the runner does not invent one (S25 not covered).
+
 ## Setup notes
 
 Stage 0 (baseline, no observability):
@@ -101,3 +137,16 @@ Stage 2 (viewers):
 - Ports remapped in our `.env`: collector 14317/14318, Phoenix 16006, Langfuse 3000 (free). The app's `CREATEX_OBSERVE_ENDPOINT` is now `http://127.0.0.1:14318`.
 - Start/stop: `scripts/stack.sh up|down|status|logs`. `down` runs `stop`, never `down -v`, so volumes survive.
 - The app Postgres container was not recreated by this stage (same container, unchanged start time).
+
+Stage 3a (scenario design): `DEMO.md` holds the catalogue. Experiments run in-process with real Ollama/Postgres (nothing committed): wrong chat/embedding model names give real Ollama 404s; a closed `POSTGRES_HOST` port gives `ConnectionRefusedError`; `LOCK TABLE items` plus a role `statement_timeout` gives a real `QueryCanceledError` (role setting reset afterwards, `pg_db_role_setting` empty). Chat and embeddings share `OLLAMA_ENDPOINT`, so per-dependency faults need optional `OLLAMA_CHAT_ENDPOINT`/`OLLAMA_EMBED_ENDPOINT` (planned for 3b).
+
+Stage 3b (demo runner):
+
+- Run: `.venv/bin/python demo/run_scenarios.py` (see DEMO.md). `demo/.env.local` (git-ignored, mode 600) holds `SENTRY_API_BASE`, `SENTRY_ORG`, `SENTRY_AUTH_TOKEN` for the viewer check; `observability/.env` and `.credentials` are read by path only.
+- `observability/.env` values carry trailing `  # comment` text; strip it when parsing (a plain `dotenv` read gave Langfuse 401).
+- Phoenix has auth on: log in at `POST /auth/login` (`admin@localhost`, `PHOENIX_ADMIN_PASSWORD`) and keep the cookie; spans: `GET /v1/projects/default/spans?limit=1000&cursor=...` (no trace filter, filter on `context.trace_id`).
+- Langfuse v4 events-only mode: `/api/public/traces/<id>` returns 404 by design; use `GET /api/public/v2/observations?traceId=<id>&limit=1000` with the project keys (basic auth).
+- Sentry SaaS: `GET /api/0/organizations/<org>/events/?dataset=spans&query=trace:<id>&field=id&project=-1&statsPeriod=24h&per_page=100`.
+- Database faults need the same role as the app: `LOCK TABLE items ... ACCESS EXCLUSIVE` and `ALTER ROLE admin SET statement_timeout='2s'` (reset after each scenario and at the start of every run; applies to new connections only, which is why each scenario starts a fresh app).
+- Secrets incident (disclosed): while looking for a Sentry token in stage 3b I printed two lines of `observability/.credentials` (the generated UI passwords) and the Sentry user token from the T3 secrets file into this session's output. Nothing was committed. Rotate the Sentry token, and the Phoenix/Langfuse UI passwords if the session log is shared.
+- Two optional app settings were added: `OLLAMA_CHAT_ENDPOINT` and `OLLAMA_EMBED_ENDPOINT` (default `OLLAMA_ENDPOINT`), documented in `.env.sample`, needed so one fault does not hit both model calls.

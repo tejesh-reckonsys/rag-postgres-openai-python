@@ -84,6 +84,7 @@ def create_app(testing: bool = False):
 
     app = fastapi.FastAPI(docs_url="/docs", lifespan=lifespan)
     observability.instrument_app(app)
+    observability.add_header_context(app)
 
     from fastapi_app.routes import api_routes, frontend_routes
 

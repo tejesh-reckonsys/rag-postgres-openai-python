@@ -110,6 +110,9 @@ class PostgresSearcher:
             "retrieval",
             self.RETRIEVAL_SOURCE,
             attributes={
+                # known from the request, so a failing retrieval still says what was asked for
+                "createx.retrieval.data_source": self.RETRIEVAL_SOURCE,
+                "createx.retrieval.top_k": top,
                 "app.retrieval.mode": mode,
                 "app.retrieval.filters": ", ".join(
                     f"{f.column} {f.comparison_operator} {f.value}" for f in (filters or [])

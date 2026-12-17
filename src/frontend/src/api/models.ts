@@ -14,6 +14,7 @@ export type ChatAppRequestOverrides = {
 
 export type ChatAppRequestContext = {
     overrides: ChatAppRequestOverrides;
+    session_id?: string;
 };
 
 export type ChatAppRequestOptions = {
