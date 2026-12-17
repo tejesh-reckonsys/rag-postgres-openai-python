@@ -60,6 +60,8 @@ def mock_session_env(monkeypatch_session):
         monkeypatch_session.setenv("POSTGRES_PASSWORD", POSTGRES_PASSWORD)
         monkeypatch_session.setenv("POSTGRES_SSL", POSTGRES_SSL)
         monkeypatch_session.setenv("RUNNING_IN_PRODUCTION", "False")
+        # Unit tests must not export telemetry (createx-observe is optional, see INTEGRATION_NOTES.md)
+        monkeypatch_session.setenv("TELEMETRY_BACKEND", "none")
         # Azure Subscription
         monkeypatch_session.setenv("AZURE_SUBSCRIPTION_ID", "test-storage-subid")
         # Azure OpenAI
@@ -91,6 +93,8 @@ def mock_session_env_openai(monkeypatch_session):
         monkeypatch_session.setenv("POSTGRES_PASSWORD", POSTGRES_PASSWORD)
         monkeypatch_session.setenv("POSTGRES_SSL", POSTGRES_SSL)
         monkeypatch_session.setenv("RUNNING_IN_PRODUCTION", "False")
+        # Unit tests must not export telemetry (createx-observe is optional, see INTEGRATION_NOTES.md)
+        monkeypatch_session.setenv("TELEMETRY_BACKEND", "none")
         # Azure Subscription
         monkeypatch_session.setenv("AZURE_SUBSCRIPTION_ID", "test-storage-subid")
         # OpenAI.com OpenAI
@@ -119,6 +123,8 @@ def mock_session_env_ollama(monkeypatch_session):
         monkeypatch_session.setenv("POSTGRES_PASSWORD", POSTGRES_PASSWORD)
         monkeypatch_session.setenv("POSTGRES_SSL", POSTGRES_SSL)
         monkeypatch_session.setenv("RUNNING_IN_PRODUCTION", "False")
+        # Unit tests must not export telemetry (createx-observe is optional, see INTEGRATION_NOTES.md)
+        monkeypatch_session.setenv("TELEMETRY_BACKEND", "none")
         # Azure Subscription
         monkeypatch_session.setenv("AZURE_SUBSCRIPTION_ID", "test-storage-subid")
         # Ollama OpenAI

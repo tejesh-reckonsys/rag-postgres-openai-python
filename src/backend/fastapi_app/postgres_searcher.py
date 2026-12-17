@@ -5,12 +5,15 @@ from openai import AsyncAzureOpenAI, AsyncOpenAI
 from sqlalchemy import Float, Integer, column, select, text
 from sqlalchemy.ext.asyncio import AsyncSession
 
+from fastapi_app import observability
 from fastapi_app.api_models import Filter
 from fastapi_app.embeddings import compute_text_embedding
 from fastapi_app.postgres_models import Item
 
 
 class PostgresSearcher:
+    RETRIEVAL_SOURCE = "postgres_items"
+
     FILTER_OPERATORS = {
         "brand": {"=", "!="},
         "price": {"=", "<", "<=", ">", ">="},
@@ -100,18 +103,40 @@ class PostgresSearcher:
         else:
             raise ValueError("Both query text and query vector are empty")
 
-        results = (
-            await self.db_session.execute(
-                sql,
-                {"embedding": np.array(query_vector), "query": query_text, "k": 60, **filter_params},
-            )
-        ).fetchall()
+        mode = "hybrid" if query_text is not None and len(query_vector) > 0 else "vector" if query_vector else "text"
+        # One retrieval step around the ranking query and the per-item fetches (the SQL spans are its children).
+        # The query embedding is a separate span before it, so embedding time and database time stay apart.
+        with observability.step(
+            "retrieval",
+            self.RETRIEVAL_SOURCE,
+            attributes={
+                "app.retrieval.mode": mode,
+                "app.retrieval.filters": ", ".join(
+                    f"{f.column} {f.comparison_operator} {f.value}" for f in (filters or [])
+                ),
+            },
+        ) as retrieval_step:
+            results = (
+                await self.db_session.execute(
+                    sql,
+                    {"embedding": np.array(query_vector), "query": query_text, "k": 60, **filter_params},
+                )
+            ).fetchall()
 
-        # Convert results to SQLAlchemy models
-        row_models = []
-        for id, _ in results[:top]:
-            item = await self.db_session.execute(select(Item).where(Item.id == id))
-            row_models.append(item.scalar())
+            # Convert results to SQLAlchemy models
+            row_models = []
+            documents = []
+            for id, score in results[:top]:
+                item = await self.db_session.execute(select(Item).where(Item.id == id))
+                row_model = item.scalar()
+                row_models.append(row_model)
+                if row_model is not None:
+                    documents.append(
+                        {"id": id, "score": score, "content": f"{row_model.name}: {row_model.description}"}
+                    )
+            retrieval_step.set_retrieval(self.RETRIEVAL_SOURCE, top, documents)
+            if not documents:
+                observability.record_empty_retrieval(self.RETRIEVAL_SOURCE)
         return row_models
 
     async def search_and_embed(

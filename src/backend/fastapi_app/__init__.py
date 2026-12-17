@@ -5,13 +5,11 @@ from contextlib import asynccontextmanager
 from typing import TypedDict
 
 import fastapi
-from azure.monitor.opentelemetry import configure_azure_monitor
 from dotenv import load_dotenv
 from openai import AsyncOpenAI
-from opentelemetry.instrumentation.openai import OpenAIInstrumentor
-from opentelemetry.instrumentation.sqlalchemy import SQLAlchemyInstrumentor
 from sqlalchemy.ext.asyncio import AsyncSession, async_sessionmaker
 
+from fastapi_app import observability
 from fastapi_app.dependencies import (
     FastAPIAppContext,
     common_parameters,
@@ -45,10 +43,16 @@ async def lifespan(app: fastapi.FastAPI) -> AsyncIterator[State]:
     sessionmaker = await create_async_sessionmaker(engine)
     chat_client = await create_openai_chat_client(azure_credential)
     embed_client = await create_openai_embed_client(azure_credential)
-    if os.getenv("APPLICATIONINSIGHTS_CONNECTION_STRING"):
+    telemetry = observability.backend()
+    if telemetry == "createx":
+        observability.instrument_engine(engine.sync_engine)
+    elif telemetry == "azure":
+        from opentelemetry.instrumentation.sqlalchemy import SQLAlchemyInstrumentor
+
         SQLAlchemyInstrumentor().instrument(engine=engine.sync_engine)
     yield {"sessionmaker": sessionmaker, "context": context, "chat_client": chat_client, "embed_client": embed_client}
     await engine.dispose()
+    observability.shutdown_observability()
 
 
 def create_app(testing: bool = False):
@@ -64,13 +68,22 @@ def create_app(testing: bool = False):
     logging.getLogger("azure.core.pipeline.policies.http_logging_policy").setLevel(logging.WARNING)
     logging.getLogger("azure.identity").setLevel(logging.WARNING)
 
-    if os.getenv("APPLICATIONINSIGHTS_CONNECTION_STRING"):
+    # Telemetry must be set up before the FastAPI app object is created. Exactly one backend is active
+    # (see fastapi_app/observability.py): createx-observe, the legacy Azure Monitor setup, or none.
+    telemetry = observability.backend()
+    if telemetry == "createx":
+        observability.setup_observability()
+    elif telemetry == "azure" and os.getenv("APPLICATIONINSIGHTS_CONNECTION_STRING"):
+        from azure.monitor.opentelemetry import configure_azure_monitor
+        from opentelemetry.instrumentation.openai import OpenAIInstrumentor
+
         logger.info("Configuring Azure Monitor")
         configure_azure_monitor(logger_name="ragapp")
         # OpenAI SDK requests use httpx, so are thus not auto-instrumented:
         OpenAIInstrumentor().instrument()
 
     app = fastapi.FastAPI(docs_url="/docs", lifespan=lifespan)
+    observability.instrument_app(app)
 
     from fastapi_app.routes import api_routes, frontend_routes
 

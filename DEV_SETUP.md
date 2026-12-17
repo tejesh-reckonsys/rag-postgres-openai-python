@@ -44,3 +44,32 @@ curl -s localhost:8123/chat -H 'content-type: application/json' -d '{
 
 Embeddings: `OPENAI_EMBED_HOST=ollama`, `OLLAMA_EMBED_MODEL=nomic-embed-text`, `OLLAMA_EMBEDDING_COLUMN=embedding_nomic`.
 Use the Ollama IP, not the MagicDNS hostname (it returns 403).
+
+## Observability (createx-observe, optional)
+
+The library is not in `requirements.txt` (it conflicts with `azure-monitor-opentelemetry`, so the Docker/Azure build is unchanged). Install it into the dev venv:
+
+```shell
+CREATEX_OBSERVE_PATH=/home/tejeshkumar/Work/createx/createx-observe scripts/install_observe.sh
+```
+
+Settings (in `.env`, see `.env.sample`):
+
+| Variable | Meaning |
+|---|---|
+| `TELEMETRY_BACKEND` | `createx`, `azure` (legacy Azure Monitor) or `none`; exactly one is active. Default: `createx` if installed |
+| `CREATEX_OBSERVE_ENVIRONMENT` | default `demo` |
+| `CREATEX_OBSERVE_CAPTURE` | `none` / `redacted` (default) / `full` (local/demo only) |
+| `CREATEX_OBSERVE_ENDPOINT` | OTLP/HTTP collector, library default `http://localhost:4318` (port taken on this host: use another) |
+
+Chat requests may carry `context.session_id` and `context.scenario_id` in the body; without them each request is its own session and scenario is `adhoc`.
+
+Conformance checks FT-01 to FT-11 on spans of real requests (needs Ollama and Postgres up; runs the app in-process, no uvicorn):
+
+```shell
+python scripts/conformance_check.py              # /chat and /chat/stream, advanced flow, plus FT-08
+python scripts/conformance_check.py --flow simple --skip-exporter-down
+python scripts/conformance_check.py --tree       # also print the span trees
+```
+
+Tests: `TELEMETRY_BACKEND=none` is set in `tests/conftest.py`.
