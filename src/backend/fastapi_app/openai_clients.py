@@ -48,6 +48,12 @@ async def create_openai_chat_client(
             base_url=os.getenv("OLLAMA_ENDPOINT"),
             api_key="nokeyneeded",
         )
+    elif OPENAI_CHAT_HOST == "openrouter":
+        logger.info("Setting up OpenAI client for chat using OpenRouter")
+        openai_chat_client = openai.AsyncOpenAI(
+            base_url=os.getenv("OPENROUTER_ENDPOINT") or "https://openrouter.ai/api/v1",
+            api_key=os.environ["OPENROUTER_KEY"],
+        )
     else:
         logger.info("Setting up OpenAI client for chat using OpenAI.com API key")
         openai_chat_client = openai.AsyncOpenAI(api_key=os.getenv("OPENAICOM_KEY"))

@@ -1,6 +1,6 @@
 import json
 from collections.abc import AsyncGenerator
-from typing import Optional
+from typing import Optional, Union
 
 from agents import (
     Agent,
@@ -76,8 +76,8 @@ class AdvancedRAGChat(RAGChatBase):
     async def search_database(
         self,
         search_query: str,
-        price_filter: Optional[PriceFilter] = None,
-        brand_filter: Optional[BrandFilter] = None,
+        price_filter: Optional[Union[PriceFilter, str]] = None,
+        brand_filter: Optional[Union[BrandFilter, str]] = None,
     ) -> SearchResults:
         """
         Search PostgreSQL database for relevant products based on user query
@@ -92,6 +92,12 @@ class AdvancedRAGChat(RAGChatBase):
         """
         # Only send non-None filters
         filters: list[Filter] = []
+        # Some local models (e.g. gemma4 via Ollama) send a placeholder string such as "" or "any" for unused
+        # optional object arguments instead of omitting them. Accept str in the schema and treat it as "no filter".
+        if isinstance(price_filter, str):
+            price_filter = None
+        if isinstance(brand_filter, str):
+            brand_filter = None
         if price_filter:
             filters.append(price_filter)
         if brand_filter:
