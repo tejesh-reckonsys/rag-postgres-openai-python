@@ -28,6 +28,7 @@ import logging  # noqa: E402
 
 logging.disable(logging.CRITICAL)
 
+import failure_coverage as coverage  # noqa: E402
 from faults import reset_role_timeout  # noqa: E402
 from scenarios import GAPS, SCENARIOS  # noqa: E402
 from viewers import Viewers  # noqa: E402
@@ -44,10 +45,44 @@ def warm_up() -> None:
     httpx.post(f"{base}/embeddings", json={"model": os.environ["OLLAMA_EMBED_MODEL"], "input": "warm up"}, timeout=300)
 
 
+def print_failure_coverage(ctx: Ctx, args) -> None:
+    """FT-13: declared and observed inventory, the status of every requirement, then the maturity of the S01 run."""
+    from collections import defaultdict
+
+    from conformance_check import exporter_down_check
+    from createx_observe.conformance import run_checks
+
+    from scenarios import expect
+
+    by_scenario: dict[str, list] = defaultdict(list)
+    for run in ctx.all_runs:
+        by_scenario[run.scenario].append(run)
+    fc = coverage.build(by_scenario)
+    if fc is None:
+        print("\nFT-13 failure coverage: not run (needs S01 as the happy run)")
+        return
+    happy = by_scenario[coverage.HAPPY][-1]
+    print("\nFT-13 FAILURE COVERAGE (happy run = S01 " + happy.trace_id + ")")
+    for rid, sc in coverage.MAPPING.items():
+        print(f"  {rid:42} <- {sc}")
+    for problem in coverage.mapping_problems(happy.spans):
+        print(f"  mapping problem: {problem}")
+    print("\n".join("  " + line for line in fc.format().splitlines()))
+    ft08 = None
+    if not args.no_ft08:
+        ft08 = exporter_down_check(happy.payload, baseline_seconds=happy.seconds)
+    report = run_checks(happy.spans, expect(coverage.HAPPY), exporter_down=ft08, failure_coverage=fc)
+    print("\nreport on the S01 run (plus FT-08 and FT-13):")
+    print("\n".join("  " + line for line in report.format().splitlines()))
+    print(f"MATURITY: {report.maturity}")
+
+
 def main() -> int:
     ap = argparse.ArgumentParser(description=__doc__, formatter_class=argparse.RawDescriptionHelpFormatter)
     ap.add_argument("--only", help="comma separated scenario ids, e.g. S01,S16")
     ap.add_argument("--list", action="store_true")
+    ap.add_argument("--coverage", action="store_true", help="FT-13 only: run S01 and the scenario of every failure requirement, print the failure coverage and the maturity")
+    ap.add_argument("--no-ft08", action="store_true", help="do not run FT-08 (one more real request) for the maturity line")
     ap.add_argument("--tree", action="store_true", help="print the span tree of every run")
     ap.add_argument("--no-export", action="store_true", help="do not send spans to the collector")
     ap.add_argument("--no-verify-viewers", action="store_true", help="skip the Phoenix/Langfuse/Sentry check")
@@ -62,6 +97,8 @@ def main() -> int:
         return 0
 
     only = {x.strip() for x in args.only.split(",")} if args.only else None
+    if args.coverage:
+        only = set(coverage.COVERAGE_SCENARIOS) | (only or set())
     tag = uuid.uuid4().hex[:6]
     ctx = Ctx(tag, export=not args.no_export, tree=args.tree)
     verify = not args.no_verify_viewers and not args.no_export
@@ -80,6 +117,7 @@ def main() -> int:
             notcov.append(sc)
             print(f"NOT-COVERED   {sc.id} {sc.name} ({sc.not_covered})")
             continue
+        ctx.current = sc.id
         v = Verdict(sc.id, gaps_allowed=GAPS.get(sc.id, ()))
         start = time.perf_counter()
         try:
@@ -102,6 +140,8 @@ def main() -> int:
         print(f"{status:<13} {sc.id} {sc.name:24} trace={trace}  {v.seconds:.1f}s{extra}", flush=True)
         for n in v.notes:
             print(f"                note: {n}")
+
+    print_failure_coverage(ctx, args)
 
     viewer_rows: dict[str, dict] = {}
     viewer_fail = False

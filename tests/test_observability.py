@@ -121,3 +121,24 @@ def test_header_middleware_sets_context_on_422(monkeypatch):
     assert (seen["ctx"].session_id, seen["ctx"].scenario_id, seen["ctx"].run_id) == ("h-s", "h-sc", "h-run")
     client.get("/x")
     assert seen["ctx"].session_id.startswith("session-") and seen["ctx"].scenario_id == "adhoc"
+
+
+def test_failure_coverage_mapping_is_consistent():
+    """demo/failure_coverage.py: every requirement maps to a scenario that exists; the app declares its step kinds."""
+    import re
+    import sys
+    from pathlib import Path
+
+    demo = Path(__file__).resolve().parent.parent / "demo"
+    sys.path.insert(0, str(demo))
+    try:
+        import failure_coverage as fc
+    finally:
+        sys.path.remove(str(demo))
+    ids = set(re.findall(r'Scenario\("(S\d+)"', (demo / "scenarios.py").read_text()))
+    assert set(fc.MAPPING.values()) <= ids and fc.HAPPY in ids
+    assert {"LLM", "EMBEDDING", "RETRIEVER", "TOOL"} <= fc.DECLARED_KINDS
+    # the request failure is a client error, every other requirement is a step failure
+    assert fc.MAPPING["request.invalid"] == "S21"
+    assert {k.split(":")[0] for k in fc.MAPPING if k != "request.invalid"} == {"LLM", "EMBEDDING", "RETRIEVER", "TOOL"}
+    assert fc.build({}) is None  # no happy run: nothing to judge

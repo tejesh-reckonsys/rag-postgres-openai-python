@@ -63,10 +63,12 @@ The library reads no headers; the app does. Order: `context.session_id` / `conte
 | S15 | chat_slow | slow | `7aa7205fe12ab35c60ee2a8ab82ad720` |  |
 | S16 | embed_model_missing | error | `98b62c6366234f0bab37c6e7855de4ba` |  |
 | S17 | embed_slow | slow | `68432e51caa1f8757d19278bfbca4d1a` |  |
-| S18 | db_down | error | `5e5d7e6d4f8b237f67b3fc51e731a326` | known-gap F-16: FT-07 (failed retriever has no honest result_count) |
+| S18 | db_down | error | `5e5d7e6d4f8b237f67b3fc51e731a326` |  |
 | S19 | db_slow_lock | slow | `6b07783347f27f80c05b374bc64f8915` |  |
-| S20 | db_timeout_canary | error | `9be4535303cdb2006c0a2fefdde83259` | known-gap F-16: FT-07 (failed retriever has no honest result_count) |
-| S21 | validation_422 | client | `773a462375daf5151c42789f39c1ba68` | known-gap F-17: FT-06 (a rejected request never reaches the handler, so there is no content) |
+| S20 | db_timeout_canary | error | `9be4535303cdb2006c0a2fefdde83259` |  |
+| S21 | validation_422 | client | `773a462375daf5151c42789f39c1ba68` | (F-17 fixed: FT-06 exempts a rejected request) |
+| S27 | embed_down | error | (see the last run) | added for FT-13: the embedding endpoint refuses connections, real model name |
+| S28 | tool_db_down | error | (see the last run) | added for FT-13: database down under the search TOOL (advanced flow), the tool step itself is ERROR |
 
 Not covered (the runner prints NOT-COVERED): S22 openrouter_rate_limited (needs an OpenRouter key and a rate-limited free tier), S23 chat_timeout (the app sets no client timeout: SDK default 600 s x 3 attempts), S24 content_filter (only Azure OpenAI raises it), S25 priced_cost (Ollama and free models have no price; inventing one would be a fake), S26 client_disconnect (not drivable through TestClient).
 
@@ -250,10 +252,27 @@ Per run: the library's conformance checks (`createx_observe.conformance.run_chec
 
 Known library gaps are an explicit allowlist (`GAPS` in `demo/scenarios.py`): scenario, check id, a reason pattern and the finding id. A failing check is tolerated only when it matches, and it is printed on the line as `known-gap F-xx`. Anything else is a FAIL.
 
-| gap | scenarios | what | finding |
-|---|---|---|---|
-| FT-07 | S18, S20 | a RETRIEVER span that failed has no honest `result_count` (`top_k` is recorded at start; `result_count` is not faked) | F-16 |
-| FT-06 | S21 | a rejected request never reaches the handler, so there is no content to redact | F-17 |
+The allowlist is now empty. F-16 (FT-07 on a failed RETRIEVER) and F-17 (FT-06 on a rejected request, S21) are fixed in the library, so S18, S20 and S21 pass without an allowance.
+
+### Failure coverage (FT-13)
+
+Silver needs FT-13: every failure the happy run implies must be visible end to end. The library lists the requirements from the S01 trace and judges the failure runs; the demo's own scenarios break the real dependencies (`demo/faults.py`), nothing is injected by the library. The mapping is in `demo/failure_coverage.py`:
+
+| requirement | scenario | how it is broken |
+|---|---|---|
+| `LLM:chat gpt-oss:20b` | S14 | chat endpoint refuses connections |
+| `EMBEDDING:embeddings nomic-embed-text` | S27 | embedding endpoint refuses connections |
+| `RETRIEVER:retrieval postgres_items` | S18 | database down (S20: statement timeout) |
+| `TOOL:execute_tool search_database` | S28 | database down under the tool (advanced flow) |
+| `request.invalid` | S21 | malformed body, 422 |
+
+S13 and S16 (a missing model) rename the span (`chat no-such-model`), so they cannot cover the requirement of the real model's span; S12 fails the Searcher AGENT (a container), not the tool step. The app has no fallback or retry path, so there are no overrides. Declared step kinds: LLM, EMBEDDING, RETRIEVER, TOOL, AGENT (no reranker, no guardrail).
+
+Run it with one command (about 1 minute, real Ollama and Postgres):
+
+    .venv/bin/python demo/run_scenarios.py --coverage --no-verify-viewers
+
+It prints the declared and observed kinds, the status of every requirement (covered, failing, missing, skipped), the S01 report with FT-08 and FT-13, and `MATURITY: silver`. A full run (`demo/run_scenarios.py`) prints the same block at the end. Result on the last live run: all five requirements covered, FT-01 to FT-11 and FT-13 PASS (FT-12 is a multi-run check, not part of Silver), maturity silver. If a requirement has no scenario (a new traced step), the block prints `mapping problem` and the requirement shows as `missing`.
 
 ## 5. Live presentation script (about 10 minutes)
 
@@ -262,7 +281,7 @@ Known library gaps are an explicit allowlist (`GAPS` in `demo/scenarios.py`): sc
 3. **Headline, S16 (3 min).** The user got an error and HTTP 200. The root says `AttributeError: 'str' object has no attribute 'query'`. Ask where they would look. Expand the tree: the deepest red span is the EMBEDDING call, 404 model not found. The fix is one setting. Then S13 for the same idea with the chat model.
 4. **Slow, S15, S17, S19 (2 min).** Same kind of question, three different owners of the time: the model (LLM spans 6 s), the embedding (4 s), the database (blocked SQL). The waterfall answers "who is slow" in seconds.
 5. **Privacy, S10 and S11 (1 min).** Canary values in the question: masked in redacted mode, absent in none mode.
-6. **Limits (optional).** S21 (a 422 is findable by session through the header) and the known gaps above.
+6. **Limits (optional).** S21 (a 422 is findable by session through the header).
 
 ## 6. Demo-only fault switches
 

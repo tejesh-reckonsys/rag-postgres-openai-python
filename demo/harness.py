@@ -70,6 +70,7 @@ class Run:
     seconds: float
     spans: list
     payload: Any = None
+    scenario: str = ""  # set by the runner (Ctx.current), used to pick the failure run of an FT-13 requirement
 
     @property
     def trace_id(self) -> str:
@@ -168,6 +169,7 @@ class Ctx:
         self.tree = tree
         self.endpoint = (os.environ.get("CREATEX_OBSERVE_ENDPOINT") or "http://127.0.0.1:14318").rstrip("/")
         self.all_runs: list[Run] = []
+        self.current = ""  # id of the scenario being run (set by the runner)
 
     def session_id(self, scenario: str, suffix: str = "") -> str:
         return f"demo-{self.tag}-{scenario}{suffix}"
@@ -207,7 +209,7 @@ class Ctx:
                         holder["seconds"] = time.perf_counter() - start
                         holder["response"] = response
         response = holder["response"]
-        run = Run(label, endpoint, response.status_code, response.text, holder["seconds"], cap.spans, payload)
+        run = Run(label, endpoint, response.status_code, response.text, holder["seconds"], cap.spans, payload, self.current)
         self.all_runs.append(run)
         if verdict is not None:
             verdict.add_run(run, primary)

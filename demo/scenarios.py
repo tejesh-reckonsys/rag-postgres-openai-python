@@ -21,9 +21,6 @@ OLLAMA = os.environ.get("OLLAMA_ENDPOINT", "http://localhost:11434/v1")
 # --- documented library gaps (INTEGRATION_NOTES.md finding ids) --------------------------------------------------
 # A failing library check is a FAIL unless it is listed here with the matching reason. Nothing else is tolerated.
 GAPS: dict[str, list[Gap]] = {
-    "S18": [Gap("FT-07", r"^span .retrieval postgres_items.*kind RETRIEVER requires createx.retrieval.result_count$", "F-16", "failed retriever has no honest result_count")],
-    "S20": [Gap("FT-07", r"^span .retrieval postgres_items.*kind RETRIEVER requires createx.retrieval.result_count$", "F-16", "failed retriever has no honest result_count")],
-    "S21": [Gap("FT-06", r"no content attributes", "F-17", "a rejected request never reaches the handler, so there is no content")],
 }
 
 
@@ -369,6 +366,35 @@ def s21(ctx: Ctx, v: Verdict) -> None:
     v.checks(run, Expectation(outcome="client_error", session_set=True, session_required=True, scenario_required=True, scenario_id=sc, forbidden_kinds=frozenset({"LLM", "EMBEDDING", "RETRIEVER", "TOOL"})), extras)
 
 
+def s27(ctx: Ctx, v: Verdict) -> None:
+    """The embedding service is down (connection refused), the model name is the real one. S16 breaks the embedding
+    with a missing model, which renames the span; FT-13 needs the same step (same span name) to fail."""
+    dead = f"http://127.0.0.1:{closed_port()}/v1"
+    run = ctx.request("run", "chat", payload(ctx, "S27", flow="simple"), env={"OLLAMA_EMBED_ENDPOINT": dead}, verdict=v)
+    if not run.failed:
+        v.fail("expected an error")
+        return
+    v.checks(
+        run,
+        expect("S27", required_kinds={"EMBEDDING": 1}, outcome="error", fault=Fault("EMBEDDING", "provider_error"), forbidden_kinds=frozenset({"LLM", "TOOL", "RETRIEVER", "AGENT"})),
+        k.root_cause(run.spans, kind_="EMBEDDING", category="provider_error", error_type="APIConnectionError"),
+    )
+
+
+def s28(ctx: Ctx, v: Verdict) -> None:
+    """The database is down under the search TOOL (advanced flow): the tool step itself must be ERROR. S12 fails the
+    Searcher AGENT, not the tool step; S18 is the simple flow, which has no tool."""
+    run = ctx.request("run", "chat", payload(ctx, "S28"), env={"POSTGRES_HOST": f"localhost:{closed_port()}"}, verdict=v)
+    if not run.failed:
+        v.fail("expected an error")
+        return
+    v.checks(
+        run,
+        expect("S28", required_kinds={"LLM": 1, "EMBEDDING": 1, "RETRIEVER": 1, "TOOL": 1, "AGENT": 1}, outcome="error", fault=Fault("TOOL", "dependency_error"), forbidden_kinds=frozenset()),
+        k.root_cause(run.spans, kind_="SQL", name="connect"),
+    )
+
+
 NOT_COVERED = [
     ("S05", "placeholder_arg_coerced", "the app no longer accepts a string for price_filter / brand_filter: that schema widening (a gemma4 workaround) made gpt-oss send malformed filters, so it was removed and there is no coercion left to show"),
     ("S22", "openrouter_rate_limited", "needs an OpenRouter key and a rate-limited free tier; OPENROUTER_KEY is not set for the demo"),
@@ -399,4 +425,6 @@ SCENARIOS = [
     Scenario("S19", "db_slow_lock", "slow", s19),
     Scenario("S20", "db_timeout_canary", "error", s20),
     Scenario("S21", "validation_422", "client", s21),
+    Scenario("S27", "embed_down", "error", s27),
+    Scenario("S28", "tool_db_down", "error", s28),
 ] + [Scenario(i, n, "n/a", None, not_covered=why) for i, n, why in NOT_COVERED]
