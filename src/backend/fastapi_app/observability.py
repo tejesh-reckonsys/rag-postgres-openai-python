@@ -18,7 +18,6 @@ See INTEGRATION_NOTES.md.
 
 from __future__ import annotations
 
-import contextvars
 import importlib.metadata
 import logging
 import os
@@ -41,9 +40,23 @@ DEFAULT_ENVIRONMENT = "demo"
 DEFAULT_CAPTURE = "redacted"
 DEFAULT_SCENARIO_ID = "adhoc"
 
-# Instrumentors enabled in init(). The library's "auto" would also turn on httpx, whose client spans
-# duplicate the LLM and embedding spans (same call, no content, plus a URL). See INTEGRATION_NOTES.md.
+# Instrumentors enabled in init(). The library's "auto" now skips httpx itself (its client spans would duplicate the
+# LLM and embedding spans); the explicit list is kept so the demo does not pick up other instrumentors.
 INSTRUMENT = ["openai", "fastapi"]
+
+# Illustrative prices (USD per million tokens) for the local Ollama models the demo runs, which have no public
+# price, so spans would otherwise carry no ``createx.cost.*``. They are hosted-equivalent list prices, checked
+# 2026-12-17. A real deployment on a priced API needs no override (genai-prices covers it). Keyed by model name
+# only (no provider), so they match whatever provider the spans report.
+DEMO_RATES = [
+    # DeepInfra list price for Gemma 4 E4B
+    cx.Rate(model="gemma4:e4b", input_per_mtok=0.02, output_per_mtok=0.10) if cx else None,
+    # OpenRouter list price for openai/gpt-oss-20b
+    cx.Rate(model="gpt-oss:20b", input_per_mtok=0.03, output_per_mtok=0.14) if cx else None,
+    # Stand-in: same as OpenAI text-embedding-3-small (output_per_mtok must still be given)
+    cx.Rate(model="nomic-embed-text", input_per_mtok=0.02, output_per_mtok=0.0) if cx else None,
+]
+DEMO_RATES = [r for r in DEMO_RATES if r is not None]
 
 
 def backend() -> str:
@@ -78,9 +91,6 @@ def setup_observability(exporter: Any = None) -> bool:
     assert cx is not None
     if cx.is_initialized():  # the caller (conformance script, tests) already did it
         return True
-    # The ASGI middleware makes one span per "http.response.body" message: ~150 empty spans for one streamed
-    # answer, and an "http receive" span that lasts as long as the stream. Neither says anything useful.
-    os.environ.setdefault("OTEL_PYTHON_ASGI_EXCLUDE_SPANS", "send,receive")
     return cx.init(
         service_name=os.getenv("CREATEX_OBSERVE_SERVICE_NAME") or SERVICE_NAME,
         environment=os.getenv("CREATEX_OBSERVE_ENVIRONMENT") or DEFAULT_ENVIRONMENT,
@@ -88,6 +98,7 @@ def setup_observability(exporter: Any = None) -> bool:
         capture=os.getenv("CREATEX_OBSERVE_CAPTURE") or DEFAULT_CAPTURE,
         instrument=INSTRUMENT,
         exporter=exporter,
+        rates=DEMO_RATES,
     )
 
 
@@ -101,29 +112,29 @@ def instrument_app(app: Any) -> bool:
 
 
 def add_header_context(app: Any) -> None:
-    """Add ``HeaderContextMiddleware`` (call after ``instrument_app``)."""
+    """Read ``X-Run-Id`` / ``X-Session-Id`` / ``X-Scenario-Id`` into the context (the library's middleware).
+
+    Without it a request that fails body validation (HTTP 422, the handler never runs) has no session, scenario
+    or run on its root span. Call after ``instrument_app``.
+    """
     if backend() == "createx":
-        app.add_middleware(HeaderContextMiddleware)
+        from createx_observe.integrations.fastapi import add_header_context as _add
+
+        _add(app)
 
 
 def instrument_engine(engine: Any) -> None:
     """Add one span per SQL statement (child of the retrieval step) to the SQLAlchemy engine."""
     if backend() != "createx":
         return
-    from opentelemetry import trace
-    from opentelemetry.instrumentation.sqlalchemy import SQLAlchemyInstrumentor
+    from createx_observe.integrations.sqlalchemy import instrument_engine as _instrument
 
-    SQLAlchemyInstrumentor().instrument(engine=engine, tracer_provider=trace.get_tracer_provider())
+    _instrument(engine)
 
 
 def shutdown_observability() -> None:
     if cx is not None and backend() == "createx":
-        from opentelemetry.instrumentation.sqlalchemy import SQLAlchemyInstrumentor
-
-        # SQLAlchemyInstrumentor is a process-wide singleton that ignores a second instrument() call; without
-        # this a second app in the same process (tests, scripts/conformance_check.py) would get no SQL spans.
-        SQLAlchemyInstrumentor().uninstrument()
-        cx.shutdown()
+        cx.shutdown()  # also undoes the SQLAlchemy instrumentor
 
 
 # --- request context ---------------------------------------------------------------------------
@@ -158,54 +169,16 @@ class RequestContext:
         )
 
 
-# Values from the optional X-Session-Id / X-Scenario-Id headers (see HeaderContextMiddleware). They exist so
-# that a request which fails body validation (HTTP 422, the handler never runs) still has a session and scenario.
-_header_ids: contextvars.ContextVar[dict[str, str]] = contextvars.ContextVar("header_ids", default={})
-
-
-class HeaderContextMiddleware:
-    """Pure ASGI middleware: read ``X-Session-Id`` / ``X-Scenario-Id`` and set the telemetry context.
-
-    Runs inside the server span (the instrumentor's middleware is outermost), so the root span of a request that
-    never reaches the handler (422) carries session, scenario and run id. Precedence for the chat handlers:
-    ``context.session_id`` / ``context.scenario_id`` in the body win, then the headers, then a generated
-    session (``session-<uuid>``) and the scenario ``adhoc``. The run id is generated here and reused by the handler.
-    """
-
-    def __init__(self, app: Any) -> None:
-        self.app = app
-
-    async def __call__(self, scope: Any, receive: Any, send: Any) -> None:
-        if scope["type"] != "http" or backend() != "createx":
-            return await self.app(scope, receive, send)
-        headers = {k.decode("latin-1").lower(): v.decode("latin-1").strip() for k, v in scope.get("headers", [])}
-        ids = {"run_id": str(uuid.uuid4())}
-        if headers.get("x-session-id"):
-            ids["session_id"] = headers["x-session-id"]
-        if headers.get("x-scenario-id"):
-            ids["scenario_id"] = headers["x-scenario-id"]
-        if len(ids) == 1:  # no header: nothing to add, the handler sets the context
-            return await self.app(scope, receive, send)
-        token = _header_ids.set(ids)
-        try:
-            with cx.context(  # type: ignore[union-attr]
-                session_id=ids.get("session_id") or f"session-{uuid.uuid4()}",
-                scenario_id=ids.get("scenario_id") or DEFAULT_SCENARIO_ID,
-                run_id=ids["run_id"],
-            ):
-                await self.app(scope, receive, send)
-        finally:
-            _header_ids.reset(token)
-
-
 def request_context(
     session_id: Optional[str], scenario_id: Optional[str], *, use_advanced_flow: bool, feature: str
 ) -> RequestContext:
-    header = _header_ids.get()
+    # The header middleware (add_header_context) has put X-Session-Id / X-Scenario-Id / run id in the library context.
+    # Precedence: body value, then header value, then generated. The run id is shared with the middleware's context.
+    header = cx.current_context() if backend() == "createx" else {}
     return RequestContext(
-        session_id=(session_id or "").strip() or header.get("session_id") or f"session-{uuid.uuid4()}",
-        scenario_id=(scenario_id or "").strip() or header.get("scenario_id") or DEFAULT_SCENARIO_ID,
-        run_id=header.get("run_id") or str(uuid.uuid4()),
+        session_id=(session_id or "").strip() or header.get("session.id") or f"session-{uuid.uuid4()}",
+        scenario_id=(scenario_id or "").strip() or header.get("createx.scenario.id") or DEFAULT_SCENARIO_ID,
+        run_id=header.get("createx.run.id") or str(uuid.uuid4()),
         workflow_name="rag_advanced" if use_advanced_flow else "rag_simple",
         feature=feature,
     )

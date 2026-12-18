@@ -60,3 +60,64 @@ def test_error_category():
     assert observability.error_category(openai.APITimeoutError(request)) == "timeout"
     assert observability.error_category(openai.APIConnectionError(request=request)) == "provider_error"
     assert observability.error_category(ValueError("x")) == "unknown"
+
+
+def test_demo_rates_price_local_model_spans(monkeypatch):
+    cx = pytest.importorskip("createx_observe")
+    from createx_observe.conformance import capture_spans
+    from opentelemetry import trace
+
+    monkeypatch.setenv("TELEMETRY_BACKEND", "createx")
+    assert {r.model for r in observability.DEMO_RATES} == {"gemma4:e4b", "gpt-oss:20b", "nomic-embed-text"}
+    with capture_spans(lambda exporter: observability.setup_observability(exporter=exporter), cx.shutdown) as cap:
+        with trace.get_tracer("test").start_as_current_span("chat gemma4:e4b") as span:
+            span.set_attribute("gen_ai.operation.name", "chat")
+            span.set_attribute("gen_ai.provider.name", "openai")
+            span.set_attribute("gen_ai.request.model", "gemma4:e4b")
+            span.set_attribute("gen_ai.response.model", "gemma4:e4b")
+            span.set_attribute("gen_ai.usage.input_tokens", 1000)
+            span.set_attribute("gen_ai.usage.output_tokens", 500)
+    chat = [s for s in cap.spans if s.name == "chat gemma4:e4b"]
+    assert chat
+    attrs = chat[0].attributes
+    assert attrs["createx.cost.amount"] > 0
+    assert str(attrs["createx.cost.rate_version"]).startswith("app-override@")
+
+
+def test_request_context_header_precedence(monkeypatch):
+    """Body wins over the X-* header values (library context), which win over generated values."""
+    cx = pytest.importorskip("createx_observe")
+    monkeypatch.setenv("TELEMETRY_BACKEND", "createx")
+    with cx.context(session_id="hdr-s", scenario_id="hdr-sc", run_id="hdr-run"):
+        ctx = observability.request_context(None, None, use_advanced_flow=True, feature="chat")
+        assert (ctx.session_id, ctx.scenario_id, ctx.run_id) == ("hdr-s", "hdr-sc", "hdr-run")
+        ctx = observability.request_context("body-s", " ", use_advanced_flow=True, feature="chat")
+        assert (ctx.session_id, ctx.scenario_id, ctx.run_id) == ("body-s", "hdr-sc", "hdr-run")
+        ctx = observability.request_context("body-s", "body-sc", use_advanced_flow=True, feature="chat")
+        assert (ctx.session_id, ctx.scenario_id, ctx.run_id) == ("body-s", "body-sc", "hdr-run")
+    # no header context: generated session, adhoc scenario, fresh run id
+    ctx = observability.request_context(None, None, use_advanced_flow=True, feature="chat")
+    assert ctx.session_id.startswith("session-") and ctx.scenario_id == "adhoc" and ctx.run_id
+
+
+def test_header_middleware_sets_context_on_422(monkeypatch):
+    """add_header_context: ids from the headers reach request_context; with no run header a run id is generated."""
+    pytest.importorskip("createx_observe")
+    from fastapi import FastAPI
+    from fastapi.testclient import TestClient
+
+    monkeypatch.setenv("TELEMETRY_BACKEND", "createx")
+    app = FastAPI()
+    seen = {}
+
+    @app.get("/x")
+    def x():
+        seen["ctx"] = observability.request_context(None, None, use_advanced_flow=True, feature="chat")
+        return {}
+
+    observability.add_header_context(app)
+    client = TestClient(app)
+    client.get("/x", headers={"X-Session-Id": "h-s", "X-Scenario-Id": "h-sc", "X-Run-Id": "h-run"})
+    assert (seen["ctx"].session_id, seen["ctx"].scenario_id, seen["ctx"].run_id) == ("h-s", "h-sc", "h-run")
+    client.get("/x")
+    assert seen["ctx"].session_id.startswith("session-") and seen["ctx"].scenario_id == "adhoc"

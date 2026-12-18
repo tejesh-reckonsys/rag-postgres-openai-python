@@ -366,7 +366,7 @@ def s21(ctx: Ctx, v: Verdict) -> None:
             extras.append(f"root session.id {k.attr(root, 'session.id')!r}, expected {sid!r} (from X-Session-Id)")
         if k.attr(root, "createx.scenario.id") != sc:
             extras.append(f"root createx.scenario.id {k.attr(root, 'createx.scenario.id')!r}, expected {sc!r} (from X-Scenario-Id)")
-    v.checks(run, Expectation(session_set=True, session_required=True, scenario_required=True, scenario_id=sc, forbidden_kinds=frozenset({"LLM", "EMBEDDING", "RETRIEVER", "TOOL"})), extras)
+    v.checks(run, Expectation(outcome="client_error", session_set=True, session_required=True, scenario_required=True, scenario_id=sc, forbidden_kinds=frozenset({"LLM", "EMBEDDING", "RETRIEVER", "TOOL"})), extras)
 
 
 NOT_COVERED = [
