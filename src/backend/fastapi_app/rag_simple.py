@@ -13,6 +13,7 @@ from agents import (
 from openai import AsyncOpenAI
 from openai.types.responses import ResponseInputItemParam, ResponseTextDeltaEvent
 
+from fastapi_app import observability
 from fastapi_app.api_models import (
     ChatRequestOverrides,
     ItemPublic,
@@ -89,11 +90,16 @@ class SimpleRAGChat(RAGChatBase):
         items: list[ItemPublic],
         earlier_thoughts: list[ThoughtStep],
     ) -> RetrievalResponse:
-        run_results = await Runner.run(
-            self.answer_agent,
-            input=self.chat_params.past_messages
-            + [{"content": self.prepare_rag_request(self.chat_params.original_user_query, items), "role": "user"}],
-        )
+        async with observability.step(
+            "agent", self.answer_agent.name, attributes={"app.rag.stage": "answer_generation"}
+        ) as agent_step:
+            agent_step.set_input(self.chat_params.original_user_query)
+            run_results = await Runner.run(
+                self.answer_agent,
+                input=self.chat_params.past_messages
+                + [{"content": self.prepare_rag_request(self.chat_params.original_user_query, items), "role": "user"}],
+            )
+            agent_step.set_output(str(run_results.final_output))
 
         return RetrievalResponse(
             output_text=str(run_results.final_output),
@@ -111,11 +117,13 @@ class SimpleRAGChat(RAGChatBase):
             ),
         )
 
+    @observability.step("agent", "Answerer", attributes={"app.rag.stage": "answer_generation"})
     async def answer_stream(
         self,
         items: list[ItemPublic],
         earlier_thoughts: list[ThoughtStep],
     ) -> AsyncGenerator[RetrievalResponseDelta, None]:
+        observability.current_step().set_input(self.chat_params.original_user_query)
         run_results = Runner.run_streamed(
             self.answer_agent,
             input=self.chat_params.past_messages
@@ -138,7 +146,10 @@ class SimpleRAGChat(RAGChatBase):
             ),
         )
 
+        answer: list[str] = []
         async for event in run_results.stream_events():
             if isinstance(event, RawResponsesStreamEvent) and isinstance(event.data, ResponseTextDeltaEvent):
+                answer.append(str(event.data.delta))
                 yield RetrievalResponseDelta(type="response.output_text.delta", delta=str(event.data.delta))
+        observability.current_step().set_output("".join(answer))
         return

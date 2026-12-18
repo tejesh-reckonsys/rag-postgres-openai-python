@@ -1,0 +1,4 @@
+# Secrets and evidence; never commit.
+.env
+.credentials
+data/

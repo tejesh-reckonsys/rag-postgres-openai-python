@@ -21,6 +21,10 @@ class ChatRequestOverrides(BaseModel):
 
 class ChatRequestContext(BaseModel):
     overrides: ChatRequestOverrides
+    # Optional telemetry identifiers set by the client (see observability.py). Without a session_id each request
+    # is its own session; without a scenario_id the scenario is "adhoc".
+    session_id: Optional[str] = None
+    scenario_id: Optional[str] = None
 
 
 class ChatRequest(BaseModel):

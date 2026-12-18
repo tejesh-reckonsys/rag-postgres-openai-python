@@ -1,0 +1,4 @@
+# Optional: createx-observe (observability demo). NOT part of requirements.txt, so the Azure / Docker build is unchanged.
+# Install with scripts/install_observe.sh (it removes the packages that conflict first, see INTEGRATION_NOTES.md).
+# CREATEX_OBSERVE_PATH is the checkout of the library, e.g. /home/me/Work/createx/createx-observe
+-e ${CREATEX_OBSERVE_PATH}[openai,fastapi,prices,sqlalchemy]

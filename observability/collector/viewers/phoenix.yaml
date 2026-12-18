@@ -1,0 +1,25 @@
+# Arize Phoenix (self-hosted, compose profile `phoenix`). Phoenix >= 15.10
+# converts gen_ai.* attributes on ingest. OTLP over HTTP on port 6006.
+exporters:
+  otlphttp/phoenix:
+    endpoint: http://phoenix:6006
+    headers:
+      # Phoenix runs with authentication on. PHOENIX_API_KEY is a system API key
+      # or, by default, PHOENIX_ADMIN_SECRET (see deploy/README.md).
+      authorization: Bearer ${env:PHOENIX_API_KEY}
+    retry_on_failure:
+      enabled: true
+      max_elapsed_time: 60s
+    sending_queue:
+      enabled: true
+      # 32 MiB of serialized data on disk; arithmetic in base.yaml.
+      sizer: bytes
+      queue_size: 33554432
+      storage: file_storage
+
+service:
+  pipelines:
+    traces/phoenix:
+      receivers: [otlp]
+      processors: [memory_limiter, batch]
+      exporters: [otlphttp/phoenix]

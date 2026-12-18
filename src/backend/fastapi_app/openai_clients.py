@@ -45,8 +45,15 @@ async def create_openai_chat_client(
     elif OPENAI_CHAT_HOST == "ollama":
         logger.info("Setting up OpenAI client for chat using Ollama")
         openai_chat_client = openai.AsyncOpenAI(
-            base_url=os.getenv("OLLAMA_ENDPOINT"),
+            # OLLAMA_CHAT_ENDPOINT / OLLAMA_EMBED_ENDPOINT let chat and embeddings use different servers
+            base_url=os.getenv("OLLAMA_CHAT_ENDPOINT") or os.getenv("OLLAMA_ENDPOINT"),
             api_key="nokeyneeded",
+        )
+    elif OPENAI_CHAT_HOST == "openrouter":
+        logger.info("Setting up OpenAI client for chat using OpenRouter")
+        openai_chat_client = openai.AsyncOpenAI(
+            base_url=os.getenv("OPENROUTER_ENDPOINT") or "https://openrouter.ai/api/v1",
+            api_key=os.environ["OPENROUTER_KEY"],
         )
     else:
         logger.info("Setting up OpenAI client for chat using OpenAI.com API key")
@@ -93,7 +100,7 @@ async def create_openai_embed_client(
     elif OPENAI_EMBED_HOST == "ollama":
         logger.info("Setting up OpenAI client for embeddings using Ollama")
         openai_embed_client = openai.AsyncOpenAI(
-            base_url=os.getenv("OLLAMA_ENDPOINT"),
+            base_url=os.getenv("OLLAMA_EMBED_ENDPOINT") or os.getenv("OLLAMA_ENDPOINT"),
             api_key="nokeyneeded",
         )
     else:

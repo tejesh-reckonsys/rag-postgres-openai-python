@@ -16,6 +16,7 @@ from agents import (
 from openai import AsyncOpenAI
 from openai.types.responses import EasyInputMessageParam, ResponseInputItemParam, ResponseTextDeltaEvent
 
+from fastapi_app import observability
 from fastapi_app.api_models import (
     BrandFilter,
     ChatRequestOverrides,
@@ -96,16 +97,27 @@ class AdvancedRAGChat(RAGChatBase):
             filters.append(price_filter)
         if brand_filter:
             filters.append(brand_filter)
-        results = await self.searcher.search_and_embed(
-            search_query,
-            top=self.chat_params.top,
-            enable_vector_search=self.chat_params.enable_vector_search,
-            enable_text_search=self.chat_params.enable_text_search,
-            filters=filters,
-        )
-        return SearchResults(
-            query=search_query, items=[ItemPublic.model_validate(item.to_dict()) for item in results], filters=filters
-        )
+        # The tool call is a step of its own: it is where the model's arguments meet the database, so a bad
+        # argument (validation, filter) or a slow query shows up here and not on the model call.
+        async with observability.step("tool", "search_database") as tool_step:
+            tool_step.set_tool(
+                "search_database",
+                arguments={
+                    "search_query": search_query,
+                    "price_filter": price_filter.model_dump() if price_filter else None,
+                    "brand_filter": brand_filter.model_dump() if brand_filter else None,
+                },
+            )
+            results = await self.searcher.search_and_embed(
+                search_query,
+                top=self.chat_params.top,
+                enable_vector_search=self.chat_params.enable_vector_search,
+                enable_text_search=self.chat_params.enable_text_search,
+                filters=filters,
+            )
+            items = [ItemPublic.model_validate(item.to_dict()) for item in results]
+            tool_step.set_tool(result=[{"id": item.id, "name": item.name, "price": item.price} for item in items])
+        return SearchResults(query=search_query, items=items, filters=filters)
 
     async def prepare_context(self) -> tuple[list[ItemPublic], list[ThoughtStep]]:
         few_shots: list[ResponseInputItemParam] = json.loads(self.query_fewshots)
@@ -113,12 +125,21 @@ class AdvancedRAGChat(RAGChatBase):
         new_user_message = EasyInputMessageParam(role="user", content=user_query)
         all_messages = few_shots + self.chat_params.past_messages + [new_user_message]
 
-        run_results = await Runner.run(self.search_agent, input=all_messages)
-        most_recent_response = run_results.new_items[-1]
-        if isinstance(most_recent_response, ToolCallOutputItem):
-            search_results = most_recent_response.output
-        else:
-            raise ValueError("Error retrieving search results, model did not call tool properly")
+        # Query rewrite: one model call that turns the chat into search arguments by calling search_database.
+        # The LLM span (from the OpenAI instrumentor) and the tool step are children of this agent step.
+        async with observability.step(
+            "agent", self.search_agent.name, attributes={"app.rag.stage": "query_rewrite"}
+        ) as agent_step:
+            agent_step.set_input(self.chat_params.original_user_query)
+            run_results = await Runner.run(self.search_agent, input=all_messages)
+            most_recent_response = run_results.new_items[-1]
+            if isinstance(most_recent_response, ToolCallOutputItem):
+                search_results = most_recent_response.output
+            else:
+                error = ValueError("Error retrieving search results, model did not call tool properly")
+                agent_step.record_error("tool_schema_error", error)
+                raise error
+            agent_step.set_output(search_results.query)
 
         thoughts = [
             ThoughtStep(
@@ -149,11 +170,16 @@ class AdvancedRAGChat(RAGChatBase):
         items: list[ItemPublic],
         earlier_thoughts: list[ThoughtStep],
     ) -> RetrievalResponse:
-        run_results = await Runner.run(
-            self.answer_agent,
-            input=self.chat_params.past_messages
-            + [{"content": self.prepare_rag_request(self.chat_params.original_user_query, items), "role": "user"}],
-        )
+        async with observability.step(
+            "agent", self.answer_agent.name, attributes={"app.rag.stage": "answer_generation"}
+        ) as agent_step:
+            agent_step.set_input(self.chat_params.original_user_query)
+            run_results = await Runner.run(
+                self.answer_agent,
+                input=self.chat_params.past_messages
+                + [{"content": self.prepare_rag_request(self.chat_params.original_user_query, items), "role": "user"}],
+            )
+            agent_step.set_output(str(run_results.final_output))
 
         return RetrievalResponse(
             output_text=str(run_results.final_output),
@@ -171,11 +197,13 @@ class AdvancedRAGChat(RAGChatBase):
             ),
         )
 
+    @observability.step("agent", "Answerer", attributes={"app.rag.stage": "answer_generation"})
     async def answer_stream(
         self,
         items: list[ItemPublic],
         earlier_thoughts: list[ThoughtStep],
     ) -> AsyncGenerator[RetrievalResponseDelta, None]:
+        observability.current_step().set_input(self.chat_params.original_user_query)
         run_results = Runner.run_streamed(
             self.answer_agent,
             input=self.chat_params.past_messages
@@ -198,7 +226,10 @@ class AdvancedRAGChat(RAGChatBase):
             ),
         )
 
+        answer: list[str] = []
         async for event in run_results.stream_events():
             if isinstance(event, RawResponsesStreamEvent) and isinstance(event.data, ResponseTextDeltaEvent):
+                answer.append(str(event.data.delta))
                 yield RetrievalResponseDelta(type="response.output_text.delta", delta=str(event.data.delta))
+        observability.current_step().set_output("".join(answer))
         return

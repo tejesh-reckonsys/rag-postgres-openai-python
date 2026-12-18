@@ -1,0 +1,239 @@
+name: cxo-demo
+
+# createx-observe sample stack. A coding agent copies or MERGES this into a
+# project's existing compose file (see AGENTS.md); it is not run as-is in
+# production. All published ports are bound to 127.0.0.1.
+#
+#   docker compose up -d                              collector only
+#   docker compose --profile phoenix up -d            + Phoenix
+#   docker compose --profile langfuse up -d           + Langfuse
+#   docker compose --profile phoenix --profile langfuse up -d
+#
+# Which viewers the collector exports to is chosen separately, with
+# COLLECTOR_VIEWER_1..3 in .env (phoenix | langfuse | sentry | none).
+
+x-collector-config: &collector-config
+  - --config=/etc/otelcol/base.yaml
+  - --config=/etc/otelcol/viewers/${COLLECTOR_VIEWER_1:-none}.yaml
+  - --config=/etc/otelcol/viewers/${COLLECTOR_VIEWER_2:-none}.yaml
+  - --config=/etc/otelcol/viewers/${COLLECTOR_VIEWER_3:-none}.yaml
+
+services:
+  otel-collector:
+    image: otel/opentelemetry-collector-contrib:0.167.0
+    command: *collector-config
+    # Run as the host user so the ./data bind mount is writable (the image's own
+    # user is 10001). Set COLLECTOR_UID/COLLECTOR_GID in .env if yours differ.
+    user: "${COLLECTOR_UID:-1000}:${COLLECTOR_GID:-1000}"
+    environment:
+      # Phoenix: a scoped system API key if you have one, else the admin secret
+      # (valid as a bearer token, see README "Headless setup").
+      PHOENIX_API_KEY: ${PHOENIX_API_KEY:-${PHOENIX_ADMIN_SECRET:-}}
+      # Langfuse: the keys created by headless initialization below.
+      LANGFUSE_SECRET_KEY: ${LANGFUSE_INIT_PROJECT_SECRET_KEY:-}
+      LANGFUSE_PROJECT_ID: ${LANGFUSE_INIT_PROJECT_ID:-}
+      SENTRY_OTLP_TRACES_ENDPOINT: ${SENTRY_OTLP_TRACES_ENDPOINT:-}
+      SENTRY_PUBLIC_KEY: ${SENTRY_PUBLIC_KEY:-}
+    volumes:
+      - ./collector:/etc/otelcol:ro
+      - ./data:/data
+    ports:
+      - "127.0.0.1:${OTLP_GRPC_PORT:-4317}:4317"   # OTLP gRPC
+      - "127.0.0.1:${OTLP_HTTP_PORT:-4318}:4318"   # OTLP HTTP
+    restart: unless-stopped
+
+  # The collector image has no shell, so it cannot run its own healthcheck.
+  # This sidecar probes the collector's health_check extension instead.
+  otel-collector-health:
+    image: busybox:1.37.0
+    command: ["sleep", "infinity"]
+    healthcheck:
+      test: ["CMD", "wget", "-q", "-O", "/dev/null", "http://otel-collector:13133/"]
+      interval: 10s
+      timeout: 3s
+      retries: 5
+      start_period: 5s
+    depends_on:
+      - otel-collector
+
+  # ---- Phoenix (profile: phoenix) -------------------------------------------
+  phoenix:
+    profiles: [phoenix]
+    image: arizephoenix/phoenix:version-23.0.0
+    environment:
+      PHOENIX_ENABLE_AUTH: "true"
+      PHOENIX_SECRET: ${PHOENIX_SECRET:-}
+      # Usable as a bearer token for the first (admin) user: no UI step needed.
+      PHOENIX_ADMIN_SECRET: ${PHOENIX_ADMIN_SECRET:-}
+      # UI login: admin@localhost with this password. Empty = Phoenix default
+      # ("admin", forced reset on first login).
+      PHOENIX_DEFAULT_ADMIN_INITIAL_PASSWORD: ${PHOENIX_ADMIN_PASSWORD:-}
+      PHOENIX_WORKING_DIR: /data
+    volumes:
+      - phoenix-data:/data
+    ports:
+      - "127.0.0.1:${PHOENIX_PORT:-6006}:6006"   # UI and OTLP HTTP
+    healthcheck:
+      # Probe via Python; the image is not guaranteed to ship curl.
+      test: ["CMD", "python", "-c", "import urllib.request as u; u.urlopen('http://localhost:6006/healthz')"]
+      interval: 10s
+      timeout: 5s
+      retries: 10
+      start_period: 20s
+    restart: unless-stopped
+
+  # ---- Langfuse (profile: langfuse) -----------------------------------------
+  langfuse-web:
+    profiles: [langfuse]
+    image: langfuse/langfuse:4.99.0
+    depends_on: &langfuse-deps
+      langfuse-postgres: { condition: service_healthy }
+      langfuse-clickhouse: { condition: service_healthy }
+      langfuse-redis: { condition: service_healthy }
+      langfuse-rustfs: { condition: service_healthy }
+      langfuse-rustfs-init: { condition: service_completed_successfully }
+    # Fail fast: compose cannot use `${VAR:?}` here (it interpolates services
+    # whose profile is off, so a missing Langfuse secret would break a
+    # Phoenix-only start). Each service checks its own secrets instead.
+    entrypoint: ["sh", "-c", "for v in SALT ENCRYPTION_KEY NEXTAUTH_SECRET CLICKHOUSE_PASSWORD REDIS_AUTH LANGFUSE_S3_EVENT_UPLOAD_SECRET_ACCESS_KEY LANGFUSE_INIT_PROJECT_SECRET_KEY; do [ -n \"$$(printenv $$v)\" ] || { echo \"$$v is empty: run deploy/scripts/init-env.sh\" >&2; exit 1; }; done; exec dumb-init -- ./web/entrypoint.sh \"$$@\"", "--"]
+    command: ["node", "./web/server.js"]   # entrypoint override drops the image CMD
+    environment: &langfuse-env
+      DATABASE_URL: postgresql://postgres:${LANGFUSE_POSTGRES_PASSWORD:-}@langfuse-postgres:5432/postgres
+      SALT: ${LANGFUSE_SALT:-}
+      ENCRYPTION_KEY: ${LANGFUSE_ENCRYPTION_KEY:-}  # openssl rand -hex 32
+      CLICKHOUSE_MIGRATION_URL: clickhouse://langfuse-clickhouse:9000
+      CLICKHOUSE_URL: http://langfuse-clickhouse:8123
+      CLICKHOUSE_USER: clickhouse
+      CLICKHOUSE_PASSWORD: ${LANGFUSE_CLICKHOUSE_PASSWORD:-}
+      CLICKHOUSE_CLUSTER_ENABLED: "false"
+      REDIS_HOST: langfuse-redis
+      REDIS_PORT: 6379
+      REDIS_AUTH: ${LANGFUSE_REDIS_PASSWORD:-}
+      LANGFUSE_S3_EVENT_UPLOAD_BUCKET: langfuse
+      LANGFUSE_S3_EVENT_UPLOAD_REGION: us-east-1
+      LANGFUSE_S3_EVENT_UPLOAD_ACCESS_KEY_ID: langfuse
+      LANGFUSE_S3_EVENT_UPLOAD_SECRET_ACCESS_KEY: ${LANGFUSE_S3_SECRET_KEY:-}
+      LANGFUSE_S3_EVENT_UPLOAD_ENDPOINT: http://langfuse-rustfs:9000
+      LANGFUSE_S3_EVENT_UPLOAD_FORCE_PATH_STYLE: "true"
+      # Media uploads (LANGFUSE_S3_MEDIA_UPLOAD_*) and batch exports
+      # (LANGFUSE_S3_BATCH_EXPORT_*) are NOT configured: those Langfuse features
+      # stay off. Only event upload uses the bucket.
+      TELEMETRY_ENABLED: "false"
+      # Required by web; shared with the worker through the anchor, where they are unused.
+      NEXTAUTH_URL: http://localhost:${LANGFUSE_PORT:-3000}
+      NEXTAUTH_SECRET: ${LANGFUSE_NEXTAUTH_SECRET:-}
+      # Headless initialization: org, project, keys and a first user exist at startup.
+      LANGFUSE_INIT_ORG_ID: ${LANGFUSE_INIT_ORG_ID:-}
+      LANGFUSE_INIT_ORG_NAME: ${LANGFUSE_INIT_ORG_NAME:-}
+      LANGFUSE_INIT_PROJECT_ID: ${LANGFUSE_INIT_PROJECT_ID:-}
+      LANGFUSE_INIT_PROJECT_NAME: ${LANGFUSE_INIT_PROJECT_NAME:-}
+      LANGFUSE_INIT_PROJECT_PUBLIC_KEY: ${LANGFUSE_INIT_PROJECT_PUBLIC_KEY:-}
+      LANGFUSE_INIT_PROJECT_SECRET_KEY: ${LANGFUSE_INIT_PROJECT_SECRET_KEY:-}
+      LANGFUSE_INIT_USER_EMAIL: ${LANGFUSE_INIT_USER_EMAIL:-}
+      LANGFUSE_INIT_USER_NAME: ${LANGFUSE_INIT_USER_NAME:-}
+      LANGFUSE_INIT_USER_PASSWORD: ${LANGFUSE_INIT_USER_PASSWORD:-}
+    ports:
+      - "127.0.0.1:${LANGFUSE_PORT:-3000}:3000"
+    restart: unless-stopped
+
+  langfuse-worker:
+    profiles: [langfuse]
+    image: langfuse/langfuse-worker:4.99.0
+    entrypoint: ["sh", "-c", "for v in SALT ENCRYPTION_KEY NEXTAUTH_SECRET CLICKHOUSE_PASSWORD REDIS_AUTH LANGFUSE_S3_EVENT_UPLOAD_SECRET_ACCESS_KEY LANGFUSE_INIT_PROJECT_SECRET_KEY; do [ -n \"$$(printenv $$v)\" ] || { echo \"$$v is empty: run deploy/scripts/init-env.sh\" >&2; exit 1; }; done; exec dumb-init -- ./worker/entrypoint.sh \"$$@\"", "--"]
+    command: ["node", "worker/dist/index.js"]
+    depends_on: *langfuse-deps
+    environment: *langfuse-env
+    restart: unless-stopped
+
+  langfuse-postgres:
+    profiles: [langfuse]
+    image: postgres:17.12-alpine
+    environment:
+      POSTGRES_PASSWORD: ${LANGFUSE_POSTGRES_PASSWORD:-}   # postgres refuses an empty one
+    volumes:
+      - langfuse-postgres:/var/lib/postgresql/data
+    healthcheck:
+      test: ["CMD-SHELL", "pg_isready -U postgres"]
+      interval: 5s
+      timeout: 5s
+      retries: 10
+    restart: unless-stopped
+
+  langfuse-clickhouse:
+    profiles: [langfuse]
+    image: clickhouse/clickhouse-server:26.3.62.3
+    # Without a password ClickHouse would run its default user open: refuse.
+    entrypoint: ["sh", "-c", "[ -n \"$$CLICKHOUSE_PASSWORD\" ] || { echo 'LANGFUSE_CLICKHOUSE_PASSWORD is empty: run deploy/scripts/init-env.sh' >&2; exit 1; }; exec /entrypoint.sh \"$$@\"", "--"]
+    environment:
+      CLICKHOUSE_USER: clickhouse
+      CLICKHOUSE_PASSWORD: ${LANGFUSE_CLICKHOUSE_PASSWORD:-}
+    volumes:
+      - langfuse-clickhouse:/var/lib/clickhouse
+    healthcheck:
+      test: ["CMD-SHELL", "wget --no-verbose --tries=1 --spider http://localhost:8123/ping || exit 1"]
+      interval: 5s
+      timeout: 5s
+      retries: 10
+    restart: unless-stopped
+
+  langfuse-redis:
+    profiles: [langfuse]
+    image: redis:7.4.12-alpine
+    user: redis
+    # Refuses to start without a password. The password goes in through a config
+    # on stdin, so it is not on the process command line.
+    entrypoint: ["sh", "-c", "[ -n \"$$REDIS_PASSWORD\" ] || { echo 'LANGFUSE_REDIS_PASSWORD is empty: run deploy/scripts/init-env.sh' >&2; exit 1; }; printf 'requirepass %s\\nmaxmemory-policy noeviction\\n' \"$$REDIS_PASSWORD\" | exec redis-server -"]
+    healthcheck:
+      test: ["CMD-SHELL", "REDISCLI_AUTH=\"$$REDIS_PASSWORD\" redis-cli ping | grep PONG"]
+      interval: 5s
+      timeout: 3s
+      retries: 10
+    environment:
+      REDIS_PASSWORD: ${LANGFUSE_REDIS_PASSWORD:-}
+    restart: unless-stopped
+
+  # S3-compatible blob store for Langfuse event uploads. RustFS
+  # refuses to start with an empty RUSTFS_SECRET_KEY.
+  langfuse-rustfs:
+    profiles: [langfuse]
+    image: rustfs/rustfs:1.0.7
+    environment:
+      RUSTFS_ACCESS_KEY: langfuse
+      RUSTFS_SECRET_KEY: ${LANGFUSE_S3_SECRET_KEY:-}
+    volumes:
+      - langfuse-rustfs:/data
+    healthcheck:
+      test: ["CMD", "curl", "-sf", "http://localhost:9000/health"]
+      interval: 5s
+      timeout: 3s
+      retries: 10
+      start_period: 5s
+    restart: unless-stopped
+
+  # Langfuse needs the bucket to exist; RustFS has no bucket-bootstrap option.
+  # Plain curl with SigV4 does it. The secret reaches curl through a stdin
+  # config (printf is a shell builtin), so it never appears in argv or logs.
+  langfuse-rustfs-init:
+    profiles: [langfuse]
+    image: curlimages/curl:8.23.0
+    depends_on:
+      langfuse-rustfs: { condition: service_healthy }
+    environment:
+      S3_SECRET: ${LANGFUSE_S3_SECRET_KEY:-}
+    entrypoint:
+      - sh
+      - -ec
+      - |
+        url=http://langfuse-rustfs:9000/langfuse
+        s3() { printf 'user = "langfuse:%s"\n' "$$S3_SECRET" | curl -sS -o /dev/null -w '%{http_code}' --aws-sigv4 aws:amz:us-east-1:s3 -K - "$$@"; }
+        [ "$$(s3 --head "$$url")" = 200 ] && { echo "bucket langfuse exists"; exit 0; }
+        code=$$(s3 -X PUT "$$url")
+        # 200 = created, 409 = BucketAlreadyOwnedByYou (lost a race).
+        case "$$code" in 200|409) echo "bucket langfuse ready ($$code)";; *) echo "create bucket failed: HTTP $$code" >&2; exit 1;; esac
+    restart: "no"
+
+volumes:
+  phoenix-data:
+  langfuse-postgres:
+  langfuse-clickhouse:
+  langfuse-rustfs:

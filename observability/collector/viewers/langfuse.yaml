@@ -1,0 +1,37 @@
+# Langfuse (self-hosted, compose profile `langfuse`). Langfuse takes OTLP over
+# HTTP (protobuf or JSON) at /api/public/otel; gRPC is not supported.
+# Auth: secret key as Bearer token plus the project id (Langfuse OTLP docs).
+# The ingestion-version header makes data show up in real time on Langfuse v4.
+exporters:
+  otlphttp/langfuse:
+    endpoint: http://langfuse-web:3000/api/public/otel
+    headers:
+      authorization: Bearer ${env:LANGFUSE_SECRET_KEY}
+      langfuse-project-id: ${env:LANGFUSE_PROJECT_ID}
+      x-langfuse-ingestion-version: "4"
+    retry_on_failure:
+      enabled: true
+      max_elapsed_time: 60s
+    sending_queue:
+      enabled: true
+      # 32 MiB of serialized data on disk; arithmetic in base.yaml.
+      sizer: bytes
+      queue_size: 33554432
+      storage: file_storage
+
+processors:
+  # Langfuse reads cost from this attribute; it does not know our createx.cost.*
+  # and has no price for most local or custom models. Only the amount is mapped.
+  transform/langfuse:
+    error_mode: ignore
+    trace_statements:
+      - context: span
+        statements:
+          - set(attributes["langfuse.observation.cost_details"], Concat(["{\"total\":", String(attributes["createx.cost.amount"]), "}"], "")) where attributes["createx.cost.amount"] != nil
+
+service:
+  pipelines:
+    traces/langfuse:
+      receivers: [otlp]
+      processors: [memory_limiter, transform/langfuse, batch]
+      exporters: [otlphttp/langfuse]

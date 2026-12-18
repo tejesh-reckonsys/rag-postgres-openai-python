@@ -9,6 +9,7 @@ from fastapi.responses import StreamingResponse
 from openai import APIError
 from sqlalchemy import select, text
 
+from fastapi_app import observability
 from fastapi_app.api_models import (
     ChatRequest,
     ErrorResponse,
@@ -29,19 +30,42 @@ router = fastapi.APIRouter()
 ERROR_FILTER = {"error": "Your message contains content that was flagged by the content filter."}
 
 
-async def format_as_ndjson(r: AsyncGenerator[RetrievalResponseDelta, None]) -> AsyncGenerator[str, None]:
+def _user_query(chat_request: ChatRequest) -> str:
+    content = chat_request.input[-1].get("content") if chat_request.input else ""
+    return content if isinstance(content, str) else ""
+
+
+def request_context(chat_request: ChatRequest, feature: str) -> observability.RequestContext:
+    return observability.request_context(
+        chat_request.context.session_id,
+        chat_request.context.scenario_id,
+        use_advanced_flow=chat_request.context.overrides.use_advanced_flow,
+        feature=feature,
+    )
+
+
+async def format_as_ndjson(
+    r: AsyncGenerator[RetrievalResponseDelta, None], ctx: observability.RequestContext
+) -> AsyncGenerator[str, None]:
     """
     Format the response as NDJSON
     """
-    try:
-        async for event in r:
-            yield event.model_dump_json() + "\n"
-    except Exception as error:
-        if isinstance(error, APIError) and error.code == "content_filter":
-            yield json.dumps(ERROR_FILTER) + "\n"
-        else:
-            logging.exception("Exception while generating response stream: %s", error)
-            yield json.dumps({"error": str(error)}, ensure_ascii=False) + "\n"
+    # The stream runs after the handler returned, so the telemetry context is set again here (same run id).
+    with ctx.apply():
+        answer: list[str] = []
+        try:
+            async for event in r:
+                if event.delta:
+                    answer.append(event.delta)
+                yield event.model_dump_json() + "\n"
+            observability.set_root_io(output_value="".join(answer))
+        except Exception as error:
+            observability.record_request_error(error)
+            if isinstance(error, APIError) and error.code == "content_filter":
+                yield json.dumps(ERROR_FILTER) + "\n"
+            else:
+                logging.exception("Exception while generating response stream: %s", error)
+                yield json.dumps({"error": str(error)}, ensure_ascii=False) + "\n"
 
 
 @router.get("/items/{id}", response_model=ItemPublic)
@@ -109,44 +133,48 @@ async def chat_handler(
     openai_chat: ChatClient,
     chat_request: ChatRequest,
 ):
-    try:
-        searcher = PostgresSearcher(
-            db_session=database_session,
-            openai_embed_client=openai_embed.client,
-            embed_deployment=context.openai_embed_deployment,
-            embed_model=context.openai_embed_model,
-            embed_dimensions=context.openai_embed_dimensions,
-            embedding_column=context.embedding_column,
-        )
-        rag_flow: Union[SimpleRAGChat, AdvancedRAGChat]
-        if chat_request.context.overrides.use_advanced_flow:
-            rag_flow = AdvancedRAGChat(
-                messages=chat_request.input,
-                overrides=chat_request.context.overrides,
-                searcher=searcher,
-                openai_chat_client=openai_chat.client,
-                chat_model=context.openai_chat_model,
-                chat_deployment=context.openai_chat_deployment,
+    with request_context(chat_request, "chat").apply():
+        try:
+            observability.set_root_io(input_value=_user_query(chat_request))
+            searcher = PostgresSearcher(
+                db_session=database_session,
+                openai_embed_client=openai_embed.client,
+                embed_deployment=context.openai_embed_deployment,
+                embed_model=context.openai_embed_model,
+                embed_dimensions=context.openai_embed_dimensions,
+                embedding_column=context.embedding_column,
             )
-        else:
-            rag_flow = SimpleRAGChat(
-                messages=chat_request.input,
-                overrides=chat_request.context.overrides,
-                searcher=searcher,
-                openai_chat_client=openai_chat.client,
-                chat_model=context.openai_chat_model,
-                chat_deployment=context.openai_chat_deployment,
-            )
+            rag_flow: Union[SimpleRAGChat, AdvancedRAGChat]
+            if chat_request.context.overrides.use_advanced_flow:
+                rag_flow = AdvancedRAGChat(
+                    messages=chat_request.input,
+                    overrides=chat_request.context.overrides,
+                    searcher=searcher,
+                    openai_chat_client=openai_chat.client,
+                    chat_model=context.openai_chat_model,
+                    chat_deployment=context.openai_chat_deployment,
+                )
+            else:
+                rag_flow = SimpleRAGChat(
+                    messages=chat_request.input,
+                    overrides=chat_request.context.overrides,
+                    searcher=searcher,
+                    openai_chat_client=openai_chat.client,
+                    chat_model=context.openai_chat_model,
+                    chat_deployment=context.openai_chat_deployment,
+                )
 
-        items, thoughts = await rag_flow.prepare_context()
-        response = await rag_flow.answer(items=items, earlier_thoughts=thoughts)
-        return response
-    except Exception as e:
-        if isinstance(e, APIError) and e.code == "content_filter":
-            return ERROR_FILTER
-        else:
-            logging.exception("Exception while generating response: %s", e)
-            return {"error": str(e)}
+            items, thoughts = await rag_flow.prepare_context()
+            response = await rag_flow.answer(items=items, earlier_thoughts=thoughts)
+            observability.set_root_io(output_value=response.output_text)
+            return response
+        except Exception as e:
+            observability.record_request_error(e)
+            if isinstance(e, APIError) and e.code == "content_filter":
+                return ERROR_FILTER
+            else:
+                logging.exception("Exception while generating response: %s", e)
+                return {"error": str(e)}
 
 
 @router.post("/chat/stream")
@@ -157,6 +185,7 @@ async def chat_stream_handler(
     openai_chat: ChatClient,
     chat_request: ChatRequest,
 ):
+    ctx = request_context(chat_request, "chat_stream")
     searcher = PostgresSearcher(
         db_session=database_session,
         openai_embed_client=openai_embed.client,
@@ -189,10 +218,14 @@ async def chat_stream_handler(
     try:
         # Intentionally do search we stream down the answer, to avoid using database connections during stream
         # See https://github.com/tiangolo/fastapi/discussions/11321
-        items, thoughts = await rag_flow.prepare_context()
+        with ctx.apply():
+            observability.set_root_io(input_value=_user_query(chat_request))
+            items, thoughts = await rag_flow.prepare_context()
         result = rag_flow.answer_stream(items, thoughts)
-        return StreamingResponse(content=format_as_ndjson(result), media_type="application/x-ndjson")
+        return StreamingResponse(content=format_as_ndjson(result, ctx), media_type="application/x-ndjson")
     except Exception as e:
+        with ctx.apply():
+            observability.record_request_error(e)
         if isinstance(e, APIError) and e.code == "content_filter":
             return StreamingResponse(
                 content=json.dumps(ERROR_FILTER) + "\n",

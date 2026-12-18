@@ -63,6 +63,9 @@ async def common_parameters():
         openai_chat_deployment = None
         openai_chat_model = os.getenv("OLLAMA_CHAT_MODEL") or "phi3:3.8b"
         openai_embed_model = os.getenv("OLLAMA_EMBED_MODEL") or "nomic-embed-text"
+    elif OPENAI_CHAT_HOST == "openrouter":
+        openai_chat_deployment = None
+        openai_chat_model = os.getenv("OPENROUTER_CHAT_MODEL") or "openai/gpt-oss-20b:free"
     else:
         openai_chat_deployment = None
         openai_chat_model = os.getenv("OPENAICOM_CHAT_MODEL") or "gpt-3.5-turbo"

@@ -15,6 +15,20 @@ import { SettingsButton } from "../../components/SettingsButton";
 import { ClearChatButton } from "../../components/ClearChatButton";
 import { VectorSettings } from "../../components/VectorSettings";
 
+// One id per browser tab (sessionStorage): telemetry groups the turns of a conversation by it.
+const tabSessionId = (): string => {
+    try {
+        let id = sessionStorage.getItem("chat-session-id");
+        if (!id) {
+            id = `web-${crypto.randomUUID()}`;
+            sessionStorage.setItem("chat-session-id", id);
+        }
+        return id;
+    } catch {
+        return `web-${Math.random().toString(36).slice(2)}`;
+    }
+};
+
 const Chat = () => {
     const [isConfigPanelOpen, setIsConfigPanelOpen] = useState(false);
     const [promptTemplate, setPromptTemplate] = useState<string>("");
@@ -96,6 +110,7 @@ const Chat = () => {
             const request: ChatAppRequest = {
                 input: allMessages,
                 context: {
+                    session_id: tabSessionId(),
                     overrides: {
                         use_advanced_flow: useAdvancedFlow,
                         top: retrieveCount,

@@ -1,0 +1,24 @@
+# Sentry (SaaS, no compose service). Synthetic data only (C-04).
+# SENTRY_OTLP_TRACES_ENDPOINT and SENTRY_PUBLIC_KEY come from the Sentry
+# project settings (Client Keys, OTLP endpoint); keep them in .env.
+exporters:
+  otlphttp/sentry:
+    traces_endpoint: ${env:SENTRY_OTLP_TRACES_ENDPOINT}
+    headers:
+      x-sentry-auth: sentry sentry_key=${env:SENTRY_PUBLIC_KEY}
+    retry_on_failure:
+      enabled: true
+      max_elapsed_time: 60s
+    sending_queue:
+      enabled: true
+      # 32 MiB of serialized data on disk; arithmetic in base.yaml.
+      sizer: bytes
+      queue_size: 33554432
+      storage: file_storage
+
+service:
+  pipelines:
+    traces/sentry:
+      receivers: [otlp]
+      processors: [memory_limiter, batch]
+      exporters: [otlphttp/sentry]

@@ -1,0 +1,70 @@
+# Base collector config: receive OTLP, keep a local copy, print to the log.
+# Viewers are separate fragments (collector/viewers/*.yaml). Each fragment
+# defines its own exporter AND its own `traces/<viewer>` pipeline, so a viewer
+# that is not selected has no exporter and nothing retries against it.
+#
+# Memory and queue budget (why a down viewer cannot starve the others)
+# -------------------------------------------------------------------
+# memory_limiter: limit_mib 400, spike_limit_mib 100 -> it starts REFUSING data
+# at the soft limit, 400 - 100 = 300 MiB of process memory. It measures the whole
+# process, so a refusal hits the receiver and therefore every pipeline, including
+# the evidence file. The OTLP client sees a retryable error; nothing is dropped
+# by the collector. Everything below exists so a dead viewer never gets there.
+#
+# Each viewer pipeline has its own batch processor and its own sending_queue.
+# Batches are capped at send_batch_max_size spans. A queue is capped in BYTES
+# (sizer: bytes), not batches, so the worst case does not depend on span size:
+#   3 viewers x 32 MiB queue            =  96 MiB serialized
+#   x ~2.5 (in-memory pdata overhead)   = 240 MiB
+#   + ~50 MiB baseline (receivers, batch buffers, runtime)  ~= 290 MiB < 300 MiB
+# When a viewer's queue is full its exporter returns an error to its OWN batch
+# processor, which logs and drops that viewer's batch. The receiver and the other
+# pipelines (file, other viewers) are not affected: queue overflow is per viewer.
+# The queues are persistent (file_storage, in /data/queue): items sit on disk, so
+# the real memory use is below the figure above and survives a collector restart.
+# The figure is kept as the bound in case the storage extension is removed.
+extensions:
+  health_check:
+    endpoint: 0.0.0.0:13133
+  file_storage:
+    # Persistent sending queues. /data is the ./data bind mount, owned by
+    # COLLECTOR_UID:COLLECTOR_GID, so the directory is creatable by that user.
+    directory: /data/queue
+    create_directory: true
+    timeout: 5s
+
+receivers:
+  otlp:
+    protocols:
+      grpc:
+        endpoint: 0.0.0.0:4317
+      http:
+        endpoint: 0.0.0.0:4318
+
+processors:
+  memory_limiter:
+    check_interval: 1s
+    limit_mib: 400
+    spike_limit_mib: 100
+  batch:
+    timeout: 2s
+    send_batch_size: 256
+    send_batch_max_size: 512
+
+exporters:
+  debug:
+    verbosity: basic
+  file:
+    # Raw evidence of what left the app. The compose file mounts ./data here.
+    path: /data/traces.jsonl
+    rotation:
+      max_megabytes: 50
+      max_backups: 3
+
+service:
+  extensions: [health_check, file_storage]
+  pipelines:
+    traces/base:
+      receivers: [otlp]
+      processors: [memory_limiter, batch]
+      exporters: [debug, file]

@@ -147,3 +147,8 @@ test-results/
 
 # Test virtual environments
 test_venv*/
+
+# demo runner secrets (Sentry API token), never commit
+demo/.env.local
+demo/last_run.json
+demo/__pycache__/
