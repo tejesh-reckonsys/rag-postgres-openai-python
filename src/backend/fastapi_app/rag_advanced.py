@@ -1,6 +1,6 @@
 import json
 from collections.abc import AsyncGenerator
-from typing import Optional, Union
+from typing import Optional
 
 from agents import (
     Agent,
@@ -77,8 +77,8 @@ class AdvancedRAGChat(RAGChatBase):
     async def search_database(
         self,
         search_query: str,
-        price_filter: Optional[Union[PriceFilter, str]] = None,
-        brand_filter: Optional[Union[BrandFilter, str]] = None,
+        price_filter: Optional[PriceFilter] = None,
+        brand_filter: Optional[BrandFilter] = None,
     ) -> SearchResults:
         """
         Search PostgreSQL database for relevant products based on user query
@@ -93,17 +93,6 @@ class AdvancedRAGChat(RAGChatBase):
         """
         # Only send non-None filters
         filters: list[Filter] = []
-        # Some local models (e.g. gemma4 via Ollama) send a placeholder string such as "" or "any" for unused
-        # optional object arguments instead of omitting them. Accept str in the schema and treat it as "no filter".
-        placeholders = {
-            name: value
-            for name, value in (("price_filter", price_filter), ("brand_filter", brand_filter))
-            if isinstance(value, str)
-        }
-        if isinstance(price_filter, str):
-            price_filter = None
-        if isinstance(brand_filter, str):
-            brand_filter = None
         if price_filter:
             filters.append(price_filter)
         if brand_filter:
@@ -111,10 +100,6 @@ class AdvancedRAGChat(RAGChatBase):
         # The tool call is a step of its own: it is where the model's arguments meet the database, so a bad
         # argument (validation, filter) or a slow query shows up here and not on the model call.
         async with observability.step("tool", "search_database") as tool_step:
-            for name, value in placeholders.items():
-                # Handled model quirk: the call is corrected, the span stays OK, the event makes it visible.
-                # (the library wants an error category as reason: the model sent a malformed tool argument)
-                observability.record_fallback(f"{name}={value!r}", f"{name}=none", "tool_schema_error")
             tool_step.set_tool(
                 "search_database",
                 arguments={

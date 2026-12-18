@@ -36,13 +36,13 @@ Facts that shape the scenarios (all observed):
 - The error category is set only on LLM and SQL spans; TOOL, RETRIEVER, AGENT and root get `unknown` (F-05). "Root cause" always means the deepest ERROR span.
 - There is no retry, fallback, timeout or cache in the app. The OpenAI SDK retries connection errors twice inside one LLM span (S14).
 - `top` drives one extra `SELECT` per hit (N+1), S08.
-- gemma4 is not deterministic: it sometimes sends a placeholder string for an unused filter (S05; the app coerces it to "no filter" and records a `createx.fallback` event), sometimes skips the tool on a follow-up, sometimes returns an empty message. The runner retries those (each attempt is its own trace) and says so.
+- gemma4 is not deterministic: it sometimes skips the tool on a follow-up, sometimes returns an empty message. The runner retries those (each attempt is its own trace) and says so.
 
 ### Session and scenario context (precedence)
 
 The library reads no headers; the app does. Order: `context.session_id` / `context.scenario_id` in the request body, then the optional `X-Session-Id` / `X-Scenario-Id` headers (read by `HeaderContextMiddleware`, so a request rejected with 422 still has them), then a generated `session-<uuid>` and scenario `adhoc`. The run id is generated once per request. The browser UI sends one stable `session_id` per tab (sessionStorage).
 
-## 2. Final scenario table (last full run: 21 PASS, 0 FAIL, 0 INCONCLUSIVE, 5 not covered, all traces in all three viewers)
+## 2. Final scenario table (last full run before S05 was removed: 21 PASS, 0 FAIL, 0 INCONCLUSIVE, 5 not covered; S05 is now not covered too; all traces in all three viewers)
 
 | id | title | kind | primary trace | known gap |
 |---|---|---|---|---|
@@ -50,7 +50,7 @@ The library reads no headers; the app does. Order: `context.session_id` / `conte
 | S02 | happy_adv_stream | ok | `840f5c3581747d95c250e76845a05676` |  |
 | S03 | happy_simple_stream | ok | `031a46594fb8a9c41285f82dcc70c183` |  |
 | S04 | filters_applied | ok | `6702635be2da6fa52a94585bb964028a` |  |
-| S05 | placeholder_arg_coerced | ok + fault | `c17511a5c0d812cab6b4b3851c7ce686` |  |
+| S05 | placeholder_arg_coerced | not covered | (removed, see S05 below) |  |
 | S06 | empty_retrieval | ok + fault | `d64031541673f877d8dd3c051680a783` |  |
 | S07 | retrieval_modes | ok | `c29a3a63dd629f89d2fef654fae885ab` |  |
 | S08 | big_top_n_plus_one | ok | `e161ba5b7b377f3bcfdfe9f36fb6b1c4` |  |
@@ -72,7 +72,7 @@ Not covered (the runner prints NOT-COVERED): S22 openrouter_rate_limited (needs 
 
 Kinds: **ok** (answer, root OK), **ok + fault** (answer although something was corrected or empty; no ERROR span), **error** (no answer, root ERROR, HTTP 200), **slow** (correct but slow), **client** (4xx).
 
-Observed reproduction of the model-dependent behaviour (6 separate runs, first attempt): S04 price filter 6 of 6; S12 tool skipped 6 of 6; S05 placeholder argument seen on the first attempt in 3 of 6 (one run saw it on attempt 2, three first attempts ended with the model breaking the tool call itself and were retried). The runner makes up to 6 attempts (S05) or 3 (S04, S09 conversations); if the behaviour never shows, the scenario is INCONCLUSIVE and the run exits non-zero (never a silent PASS).
+Observed reproduction of the model-dependent behaviour (6 separate runs, first attempt): S04 price filter 6 of 6; S12 tool skipped 6 of 6. The runner makes up to 3 attempts (S04, S09 conversations); if the behaviour never shows, the scenario is INCONCLUSIVE and the run exits non-zero (never a silent PASS).
 
 ## 3. Scenarios: trace, evidence, where to look, why it matters
 
@@ -110,13 +110,11 @@ Trace ids are from the last full run. Phoenix (http://127.0.0.1:16006, project `
 - Where to look: Phoenix: TOOL span input and RETRIEVER attributes.
 - Why it matters: What the model asked for, what the database did and what came back agree.
 
-### S05 placeholder_arg_coerced  (ok + fault)
+### S05 placeholder_arg_coerced  (not covered)
 
-- Trigger: advanced flow, "Tell me about your tents".
-- Trace `c17511a5c0d812cab6b4b3851c7ce686`, session `demo-c60879-S05`.
-- Evidence: the model sends a placeholder string for `brand_filter`; the LLM span shows the raw call, the TOOL span shows `null`, a `createx.fallback` event sits on the TOOL span; no ERROR span.
-- Where to look: Phoenix: LLM span output vs TOOL span input; Sentry: span events.
-- Why it matters: A silent correction: the user gets the right answer, the trace shows that the model was wrong and the app fixed it.
+- Removed. Stage 0 widened the `search_database` tool schema so `price_filter` / `brand_filter` also accepted a string, and coerced gemma4's placeholder strings (`""`, `"any"`) to "no filter" (with a `createx.fallback` event). That widened schema made gpt-oss send malformed filter values instead of objects, which broke the advanced flow, so the string option and the coercion were removed. There is no handled fault left to show.
+- With gemma4 the placeholder now fails the tool argument validation instead of being corrected; that is a real failure but it is not a validated scenario.
+- The trace id from the last full run (`c17511a5c0d812cab6b4b3851c7ce686`) shows the old behaviour.
 
 ### S06 empty_retrieval  (ok + fault)
 
@@ -261,11 +259,10 @@ Known library gaps are an explicit allowlist (`GAPS` in `demo/scenarios.py`): sc
 
 1. **Setup (1 min).** Phoenix, Langfuse and the Sentry project open. One app, three viewers, one collector; nothing app-specific in the viewers.
 2. **Happy path, S01 and S02 (2 min).** Open the 13-span trace. Walk the tree: the Searcher decides the search (LLM, TOOL), embedding time and database time are separate spans, the Answerer answers. Show the tokens on the two LLM spans. Open S02 and point at the Answerer span that covers the stream.
-3. **Silent fix, S05 (1 min).** The LLM span output has a string filter, the TOOL span shows null, the fallback event is on the TOOL span. "The user never saw a problem; the trace shows the model was wrong."
-4. **Headline, S16 (3 min).** The user got an error and HTTP 200. The root says `AttributeError: 'str' object has no attribute 'query'`. Ask where they would look. Expand the tree: the deepest red span is the EMBEDDING call, 404 model not found. The fix is one setting. Then S13 for the same idea with the chat model.
-5. **Slow, S15, S17, S19 (2 min).** Same kind of question, three different owners of the time: the model (LLM spans 6 s), the embedding (4 s), the database (blocked SQL). The waterfall answers "who is slow" in seconds.
-6. **Privacy, S10 and S11 (1 min).** Canary values in the question: masked in redacted mode, absent in none mode.
-7. **Limits (optional).** S21 (a 422 is findable by session through the header) and the known gaps above.
+3. **Headline, S16 (3 min).** The user got an error and HTTP 200. The root says `AttributeError: 'str' object has no attribute 'query'`. Ask where they would look. Expand the tree: the deepest red span is the EMBEDDING call, 404 model not found. The fix is one setting. Then S13 for the same idea with the chat model.
+4. **Slow, S15, S17, S19 (2 min).** Same kind of question, three different owners of the time: the model (LLM spans 6 s), the embedding (4 s), the database (blocked SQL). The waterfall answers "who is slow" in seconds.
+5. **Privacy, S10 and S11 (1 min).** Canary values in the question: masked in redacted mode, absent in none mode.
+6. **Limits (optional).** S21 (a 422 is findable by session through the header) and the known gaps above.
 
 ## 6. Demo-only fault switches
 

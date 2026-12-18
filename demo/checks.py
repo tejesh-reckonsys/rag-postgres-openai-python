@@ -268,32 +268,6 @@ def tool_filters_consistent(spans, *, column: str = "price", op: str = "<", limi
     return reasons
 
 
-_PLACEHOLDER = re.compile(r"""['"](price_filter|brand_filter)['"]:\s*(['"])""")
-
-
-def raw_placeholder_args(spans) -> tuple[list[str], list[str]]:
-    """(placeholders seen on the Searcher LLM output, reasons). Reasons are empty when the quirk shows up and was handled."""
-    llms = [s for s in spans if kind(s) == "LLM"]
-    seen = []
-    for s in llms:
-        text = str(attr(s, "gen_ai.output.messages", ""))
-        seen += [m.group(1) for m in _PLACEHOLDER.finditer(text)]
-    if not seen:
-        return [], ["raw_tool_args: the model did not send a placeholder string this time"]
-    import json
-
-    tools = select(spans, kind_="TOOL")
-    reasons = []
-    if tools:
-        args = json.loads(attr(tools[0], "gen_ai.tool.call.arguments", "{}"))
-        for name in seen:
-            if args.get(name) is not None:
-                reasons.append(f"raw_tool_args: {name} was a placeholder string but the TOOL span shows {args.get(name)}")
-    else:
-        reasons.append("raw_tool_args: no TOOL span")
-    return seen, reasons
-
-
 def sql_selects(spans) -> list:
     """The per-item fetches: SELECT ... FROM items WHERE items.id = ..."""
     return [s for s in spans if is_sql(s) and sql_text(s).lstrip().upper().startswith("SELECT") and "WHERE items.id" in sql_text(s)]

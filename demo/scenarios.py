@@ -118,24 +118,6 @@ def s04(ctx: Ctx, v: Verdict) -> None:
     v.inconclusive = "the model never sent a usable price filter in 3 attempts"
 
 
-def s05(ctx: Ctx, v: Verdict) -> None:
-    """placeholder_arg_coerced: gemma sends a placeholder string for an unused filter; the app corrects it."""
-    for attempt in range(1, 7):
-        run = ctx.request(f"attempt {attempt}", "chat", payload(ctx, "S05", "Tell me about your tents", suffix=f"-a{attempt}"), verdict=v)
-        if run.failed:  # the model broke the tool call (observed); not the behaviour under test, try again
-            v.notes.append(f"attempt {attempt}: model failure, retried ({run.answer[:60]!r})")
-            continue
-        seen, reasons = k.raw_placeholder_args(run.spans)
-        if not seen:
-            v.notes.append(f"attempt {attempt}: no placeholder argument")
-            continue
-        v.primary = run.trace_id
-        v.notes.append(f"placeholder {seen} seen in attempt {attempt}")
-        v.checks(run, expect("S05", expected_events=("createx.fallback",)), reasons)
-        return
-    v.inconclusive = "no placeholder argument (with an answer) in 6 attempts"
-
-
 def s06(ctx: Ctx, v: Verdict) -> None:
     p = payload(ctx, "S06", "zzqqxxyy", flow="simple")
     p["context"]["overrides"]["retrieval_mode"] = "text"
@@ -388,6 +370,7 @@ def s21(ctx: Ctx, v: Verdict) -> None:
 
 
 NOT_COVERED = [
+    ("S05", "placeholder_arg_coerced", "the app no longer accepts a string for price_filter / brand_filter: that schema widening (a gemma4 workaround) made gpt-oss send malformed filters, so it was removed and there is no coercion left to show"),
     ("S22", "openrouter_rate_limited", "needs an OpenRouter key and a rate-limited free tier; OPENROUTER_KEY is not set for the demo"),
     ("S23", "chat_timeout", "the app sets no client timeout (SDK default 600 s x 3 attempts); a real timeout takes 30 minutes"),
     ("S24", "content_filter", "only Azure OpenAI raises policy_block; no Azure here"),
@@ -400,7 +383,6 @@ SCENARIOS = [
     Scenario("S02", "happy_adv_stream", "ok", s02),
     Scenario("S03", "happy_simple_stream", "ok", s03),
     Scenario("S04", "filters_applied", "ok", s04),
-    Scenario("S05", "placeholder_arg_coerced", "ok+fault", s05),
     Scenario("S06", "empty_retrieval", "ok+fault", s06),
     Scenario("S07", "retrieval_modes", "ok", s07),
     Scenario("S08", "big_top_n_plus_one", "ok", s08),

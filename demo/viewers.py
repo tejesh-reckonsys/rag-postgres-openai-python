@@ -38,8 +38,8 @@ class Viewers:
 
     # --- Phoenix -------------------------------------------------------------------------------------
     def phoenix_counts(self, wanted: set[str]) -> dict[str, int]:
-        client = httpx.Client(base_url=PHOENIX, timeout=60)
-        client.post("/auth/login", json={"email": "admin@localhost", "password": self.obs["PHOENIX_ADMIN_PASSWORD"]}).raise_for_status()
+        # The admin secret works as a bearer token and keeps working after the UI password is changed.
+        client = httpx.Client(base_url=PHOENIX, timeout=60, headers={"Authorization": f"Bearer {self.obs['PHOENIX_ADMIN_SECRET']}"})
         counts: dict[str, int] = {}
         cursor: Optional[str] = None
         while True:
